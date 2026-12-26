@@ -48,18 +48,25 @@ class ViewAimEngine {
     private var viewConfig: FpsViewConfig? = null
     private var lastConsumeMs: Long = 0L
 
-    // Seamless Fire + View handoff overrides (while active, deltas & smoothing stay continuous).
-    private var fireViewOverrideActive: Boolean = false
-    private var overrideAnchorX: Float? = null
-    private var overrideAnchorY: Float? = null
-    private var overrideBounds: ViewFrameBounds? = null
-    private var overrideSensX: Int? = null
-    private var overrideSensY: Int? = null
-    private var overrideInvertX: Boolean? = null
-    private var overrideInvertY: Boolean? = null
-    private var overrideCameraSpeed: Float? = null
-    private var overrideSmoothAim: Boolean? = null
-    private var overridePreventLiftAtEdge: Boolean = false
+    private data class CameraOverrideSpec(
+        val anchorX: Float,
+        val anchorY: Float,
+        val bounds: ViewFrameBounds,
+        val useViewSensitivity: Boolean,
+        val sensX: Int,
+        val sensY: Int,
+        val invertX: Boolean,
+        val invertY: Boolean,
+        val cameraSpeed: Float,
+        val smoothAim: Boolean,
+        val preventLiftAtEdge: Boolean
+    )
+
+    // Layered camera handoff overrides (Fire + View preempts Free Look; pending deltas & smoothing stay continuous).
+    private var fireViewOverride: CameraOverrideSpec? = null
+    private var freeLookOverride: CameraOverrideSpec? = null
+
+    private fun activeOverrideLocked(): CameraOverrideSpec? = fireViewOverride ?: freeLookOverride
 
     fun configure(screenWidth: Int, screenHeight: Int, viewNode: KeyNode?) {
         val resolved = viewNode?.resolveControlConfig() as? FpsViewConfig
@@ -70,13 +77,77 @@ class ViewAimEngine {
         this.screenWidth = screenWidth.coerceAtLeast(100)
         this.screenHeight = screenHeight.coerceAtLeast(100)
         this.viewConfig = config
-        if (!fireViewOverrideActive) {
+        if (activeOverrideLocked() == null) {
             resetAnchorLocked()
         }
     }
 
+    private fun buildOverrideSpecLocked(
+        xRatio: Float,
+        yRatio: Float,
+        useViewSensitivity: Boolean,
+        sensitivityX: Int,
+        sensitivityY: Int,
+        invertX: Boolean,
+        invertY: Boolean,
+        cameraSpeed: Float,
+        smoothAimCurve: Boolean,
+        preventLiftAtEdge: Boolean,
+        customDragBounds: Boolean,
+        boundsLeft: Float,
+        boundsTop: Float,
+        boundsRight: Float,
+        boundsBottom: Float,
+        defaultMarginRatio: Float
+    ): CameraOverrideSpec {
+        val ax = xRatio.coerceIn(0.03f, 0.97f) * screenWidth
+        val ay = yRatio.coerceIn(0.05f, 0.95f) * screenHeight
+
+        val rawMinX: Float
+        val rawMaxX: Float
+        val rawMinY: Float
+        val rawMaxY: Float
+        if (customDragBounds) {
+            val l = boundsLeft.coerceIn(0.02f, 0.85f)
+            val r = boundsRight.coerceIn(l + 0.10f, 0.98f)
+            val t = boundsTop.coerceIn(0.02f, 0.80f)
+            val b = boundsBottom.coerceIn(t + 0.10f, 0.98f)
+            rawMinX = l * screenWidth
+            rawMaxX = r * screenWidth
+            rawMinY = t * screenHeight
+            rawMaxY = b * screenHeight
+        } else {
+            rawMinX = screenWidth * defaultMarginRatio
+            rawMaxX = screenWidth * (1f - defaultMarginRatio)
+            rawMinY = screenHeight * defaultMarginRatio
+            rawMaxY = screenHeight * (1f - defaultMarginRatio)
+        }
+
+        // Guarantee the placed control button is always inside its active drag bounds.
+        val bounds = ViewFrameBounds(
+            minX = minOf(rawMinX, ax - 8f).coerceAtLeast(4f),
+            maxX = maxOf(rawMaxX, ax + 8f).coerceAtMost(screenWidth - 4f),
+            minY = minOf(rawMinY, ay - 8f).coerceAtLeast(4f),
+            maxY = maxOf(rawMaxY, ay + 8f).coerceAtMost(screenHeight - 4f)
+        )
+
+        return CameraOverrideSpec(
+            anchorX = ax,
+            anchorY = ay,
+            bounds = bounds,
+            useViewSensitivity = useViewSensitivity,
+            sensX = sensitivityX.coerceIn(1, 1000),
+            sensY = sensitivityY.coerceIn(1, 1000),
+            invertX = invertX,
+            invertY = invertY,
+            cameraSpeed = cameraSpeed.coerceIn(0.3f, 2.5f),
+            smoothAim = smoothAimCurve,
+            preventLiftAtEdge = preventLiftAtEdge
+        )
+    }
+
     /**
-     * Switches camera steering from the FPS View anchor to a Fire + View button anchor
+     * Switches camera steering from the FPS View (or Free Look) anchor to a Fire + View button anchor
      * WITHOUT clearing pending mouse deltas or smoothing velocity, guaranteeing a seamless transition.
      */
     fun beginFireViewHandoff(
@@ -96,82 +167,38 @@ class ViewAimEngine {
         boundsRight: Float,
         boundsBottom: Float
     ): Pair<Float, Float> = synchronized(lock) {
-        val ax = fireXRatio.coerceIn(0.03f, 0.97f) * screenWidth
-        val ay = fireYRatio.coerceIn(0.05f, 0.95f) * screenHeight
-
-        val rawMinX: Float
-        val rawMaxX: Float
-        val rawMinY: Float
-        val rawMaxY: Float
-        if (customDragBounds) {
-            val l = boundsLeft.coerceIn(0.02f, 0.85f)
-            val r = boundsRight.coerceIn(l + 0.10f, 0.98f)
-            val t = boundsTop.coerceIn(0.02f, 0.80f)
-            val b = boundsBottom.coerceIn(t + 0.10f, 0.98f)
-            rawMinX = l * screenWidth
-            rawMaxX = r * screenWidth
-            rawMinY = t * screenHeight
-            rawMaxY = b * screenHeight
-        } else {
-            rawMinX = screenWidth * 0.02f
-            rawMaxX = screenWidth * 0.98f
-            rawMinY = screenHeight * 0.02f
-            rawMaxY = screenHeight * 0.98f
-        }
-
-        // Guarantee the placed fire button is always inside the active drag bounds.
-        val bounds = ViewFrameBounds(
-            minX = minOf(rawMinX, ax - 8f).coerceAtLeast(4f),
-            maxX = maxOf(rawMaxX, ax + 8f).coerceAtMost(screenWidth - 4f),
-            minY = minOf(rawMinY, ay - 8f).coerceAtLeast(4f),
-            maxY = maxOf(rawMaxY, ay + 8f).coerceAtMost(screenHeight - 4f)
+        val spec = buildOverrideSpecLocked(
+            xRatio = fireXRatio,
+            yRatio = fireYRatio,
+            useViewSensitivity = useViewSensitivity,
+            sensitivityX = sensitivityX,
+            sensitivityY = sensitivityY,
+            invertX = invertX,
+            invertY = invertY,
+            cameraSpeed = cameraSpeed,
+            smoothAimCurve = smoothAimCurve,
+            preventLiftAtEdge = keepFiringAtEdge,
+            customDragBounds = customDragBounds,
+            boundsLeft = boundsLeft,
+            boundsTop = boundsTop,
+            boundsRight = boundsRight,
+            boundsBottom = boundsBottom,
+            defaultMarginRatio = 0.02f
         )
-
-        fireViewOverrideActive = true
-        overrideAnchorX = ax
-        overrideAnchorY = ay
-        overrideBounds = bounds
-        if (useViewSensitivity) {
-            overrideSensX = null
-            overrideSensY = null
-            overrideInvertX = null
-            overrideInvertY = null
-            overrideCameraSpeed = null
-            overrideSmoothAim = null
-        } else {
-            overrideSensX = sensitivityX.coerceIn(1, 1000)
-            overrideSensY = sensitivityY.coerceIn(1, 1000)
-            overrideInvertX = invertX
-            overrideInvertY = invertY
-            overrideCameraSpeed = cameraSpeed.coerceIn(0.3f, 2.5f)
-            overrideSmoothAim = smoothAimCurve
-        }
-        overridePreventLiftAtEdge = keepFiringAtEdge
-
-        // Move anchor immediately to (ax, ay) while preserving pendingRelX/Y, smoothedDx/Y, and lastConsumeMs.
-        anchorX = ax
-        anchorY = ay
+        fireViewOverride = spec
+        anchorX = spec.anchorX
+        anchorY = spec.anchorY
         initialized = true
-        ax to ay
+        spec.anchorX to spec.anchorY
     }
 
     /**
-     * Ends Fire + View steering and restores the normal FPS View anchor WITHOUT clearing
-     * pending mouse deltas or smoothing velocity, so camera tracking resumes with zero hitch.
+     * Ends Fire + View steering and restores either an underlying active Free Look anchor
+     * or the normal FPS View anchor WITHOUT clearing pending deltas or smoothing velocity.
      */
     fun endFireViewHandoff() = synchronized(lock) {
-        if (!fireViewOverrideActive) return@synchronized
-        fireViewOverrideActive = false
-        overrideAnchorX = null
-        overrideAnchorY = null
-        overrideBounds = null
-        overrideSensX = null
-        overrideSensY = null
-        overrideInvertX = null
-        overrideInvertY = null
-        overrideCameraSpeed = null
-        overrideSmoothAim = null
-        overridePreventLiftAtEdge = false
+        if (fireViewOverride == null) return@synchronized
+        fireViewOverride = null
         val (ax, ay) = defaultAnchorLocked()
         anchorX = ax
         anchorY = ay
@@ -179,7 +206,75 @@ class ViewAimEngine {
     }
 
     fun isFireViewHandoffActive(): Boolean = synchronized(lock) {
-        fireViewOverrideActive
+        fireViewOverride != null
+    }
+
+    /**
+     * Switches camera steering from FPS View to the Free Look (Eye) button anchor
+     * WITHOUT clearing pending mouse deltas or smoothing velocity. If Fire + View is currently active,
+     * Free Look stays staged underneath and resumes automatically when Fire releases.
+     */
+    fun beginFreeLookHandoff(
+        eyeXRatio: Float,
+        eyeYRatio: Float,
+        useViewSensitivity: Boolean,
+        sensitivityX: Int,
+        sensitivityY: Int,
+        invertX: Boolean,
+        invertY: Boolean,
+        cameraSpeed: Float,
+        smoothAimCurve: Boolean,
+        keepLookingAtEdge: Boolean,
+        customDragBounds: Boolean,
+        boundsLeft: Float,
+        boundsTop: Float,
+        boundsRight: Float,
+        boundsBottom: Float
+    ): Pair<Float, Float> = synchronized(lock) {
+        val spec = buildOverrideSpecLocked(
+            xRatio = eyeXRatio,
+            yRatio = eyeYRatio,
+            useViewSensitivity = useViewSensitivity,
+            sensitivityX = sensitivityX,
+            sensitivityY = sensitivityY,
+            invertX = invertX,
+            invertY = invertY,
+            cameraSpeed = cameraSpeed,
+            smoothAimCurve = smoothAimCurve,
+            preventLiftAtEdge = keepLookingAtEdge,
+            customDragBounds = customDragBounds,
+            boundsLeft = boundsLeft,
+            boundsTop = boundsTop,
+            boundsRight = boundsRight,
+            boundsBottom = boundsBottom,
+            defaultMarginRatio = 0.02f
+        )
+        freeLookOverride = spec
+        if (fireViewOverride == null) {
+            anchorX = spec.anchorX
+            anchorY = spec.anchorY
+            initialized = true
+        }
+        spec.anchorX to spec.anchorY
+    }
+
+    /**
+     * Ends Free Look steering and restores the active override (if Fire + View is held)
+     * or normal FPS View anchor WITHOUT dropping accumulated mouse deltas.
+     */
+    fun endFreeLookHandoff() = synchronized(lock) {
+        if (freeLookOverride == null) return@synchronized
+        freeLookOverride = null
+        if (fireViewOverride == null) {
+            val (ax, ay) = defaultAnchorLocked()
+            anchorX = ax
+            anchorY = ay
+            initialized = true
+        }
+    }
+
+    fun isFreeLookHandoffActive(): Boolean = synchronized(lock) {
+        freeLookOverride != null
     }
 
     fun accumulateDelta(dx: Float, dy: Float) = synchronized(lock) {
@@ -205,7 +300,7 @@ class ViewAimEngine {
     }
 
     private fun frameBoundsLocked(): ViewFrameBounds {
-        overrideBounds?.let { return it }
+        activeOverrideLocked()?.let { return it.bounds }
         val cfg = viewConfig
         return if (cfg != null && cfg.customViewFrame) {
             val l = cfg.viewFrameLeft.coerceIn(0.05f, 0.85f)
@@ -235,11 +330,7 @@ class ViewAimEngine {
     }
 
     private fun defaultAnchorLocked(): Pair<Float, Float> {
-        val ox = overrideAnchorX
-        val oy = overrideAnchorY
-        if (fireViewOverrideActive && ox != null && oy != null) {
-            return ox to oy
-        }
+        activeOverrideLocked()?.let { return it.anchorX to it.anchorY }
         val cfg = viewConfig
         val bounds = frameBoundsLocked()
         val rawX = cfg?.anchorXRatio ?: 0.74f
@@ -295,41 +386,52 @@ class ViewAimEngine {
         if (nowMs > 0L) lastConsumeMs = nowMs
 
         val cfg = viewConfig
-        val effInvertX = this.overrideInvertX ?: (cfg?.invertX == true)
-        val effInvertY = this.overrideInvertY ?: (cfg?.invertY == true)
+        val activeOverride = activeOverrideLocked()
+        val useOwnOverrideTuning = activeOverride != null && !activeOverride.useViewSensitivity
+        val effInvertX = if (useOwnOverrideTuning) activeOverride.invertX else (cfg?.invertX == true)
+        val effInvertY = if (useOwnOverrideTuning) activeOverride.invertY else (cfg?.invertY == true)
         val rawDx = if (effInvertX) -rawDx0 else rawDx0
         val rawDy = if (effInvertY) -rawDy0 else rawDy0
 
-        val baseSensX = this.overrideSensX ?: (overrideSensX ?: if (sensitivitySwitched) {
-            cfg?.switchedSensitivityX ?: 260
+        val baseSensX = if (useOwnOverrideTuning) {
+            activeOverride.sensX
         } else {
-            cfg?.sensitivityX ?: 110
-        })
-        val baseSensY = this.overrideSensY ?: (overrideSensY ?: if (sensitivitySwitched) {
-            cfg?.switchedSensitivityY ?: 260
+            overrideSensX ?: if (sensitivitySwitched) {
+                cfg?.switchedSensitivityX ?: 260
+            } else {
+                cfg?.sensitivityX ?: 110
+            }
+        }
+        val baseSensY = if (useOwnOverrideTuning) {
+            activeOverride.sensY
         } else {
-            cfg?.sensitivityY ?: 110
-        })
+            overrideSensY ?: if (sensitivitySwitched) {
+                cfg?.switchedSensitivityY ?: 260
+            } else {
+                cfg?.sensitivityY ?: 110
+            }
+        }
         val sensX = baseSensX.coerceIn(1, 1000)
         val sensY = baseSensY.coerceIn(1, 1000)
 
         // Velocity magnitude for acceleration & counter-acceleration curves
         val mag = sqrt(rawDx * rawDx + rawDy * rawDy)
-        val accelSetting = (cfg?.mouseAcceleration ?: 0f).coerceIn(0f, 3.0f)
+        val accelSetting = if (useOwnOverrideTuning) 0f else (cfg?.mouseAcceleration ?: 0f).coerceIn(0f, 3.0f)
         val accelGain = if (accelSetting > 0.01f) {
             1f + (mag / 45f).coerceAtMost(2.5f) * accelSetting * 0.45f
         } else 1f
 
-        val counterAccel = (cfg?.counterAcceleration ?: 0f).coerceIn(0f, 15f)
+        val counterAccel = if (useOwnOverrideTuning) 0f else (cfg?.counterAcceleration ?: 0f).coerceIn(0f, 15f)
         // Mild damping so fast flicks stay controlled without feeling sluggish or rubbery.
         val dampingFactor = 1f / (1f + (counterAccel * 0.02f) * (mag / 48f).coerceAtMost(1.5f))
 
-        val camSpeed = (this.overrideCameraSpeed ?: (cfg?.cameraSpeed ?: 1.0f)).coerceIn(0.3f, 2.5f)
+        val camSpeed = (if (useOwnOverrideTuning) activeOverride.cameraSpeed else (cfg?.cameraSpeed ?: 1.0f))
+            .coerceIn(0.3f, 2.5f)
         val baseScale = 1.45f * camSpeed * accelGain * dampingFactor
         val targetDx = rawDx * (sensX / 100f) * baseScale
         val targetDy = rawDy * (sensY / 100f) * baseScale
 
-        val effSmooth = this.overrideSmoothAim ?: (cfg?.smoothAimCurve != false)
+        val effSmooth = if (useOwnOverrideTuning) activeOverride.smoothAim else (cfg?.smoothAimCurve != false)
         val stepX: Float
         val stepY: Float
         if (effSmooth) {
@@ -348,7 +450,8 @@ class ViewAimEngine {
         }
 
         val bounds = frameBoundsLocked()
-        val preventFreeze = !fireViewOverrideActive && (cfg?.preventViewFreeze != false)
+        val hasOverride = activeOverride != null
+        val preventFreeze = !hasOverride && (cfg?.preventViewFreeze != false)
         val margin = if (preventFreeze) 28f else 0f
 
         val startX = anchorX
@@ -364,12 +467,12 @@ class ViewAimEngine {
             endY > bounds.maxY - margin
 
         if (outOfBounds) {
-            if (fireViewOverrideActive && overridePreventLiftAtEdge) {
-                // Keep firing continuously without lifting the virtual finger at the screen edge.
+            if (activeOverride != null && activeOverride.preventLiftAtEdge) {
+                // Keep Fire + View / Free Look holding continuously without lifting the virtual finger at the edge.
                 endX = endX.coerceIn(bounds.minX, bounds.maxX)
                 endY = endY.coerceIn(bounds.minY, bounds.maxY)
                 clamped = true
-            } else if (fireViewOverrideActive || preventFreeze || cfg?.onlyReleaseAtEdge != true) {
+            } else if (hasOverride || preventFreeze || cfg?.onlyReleaseAtEdge != true) {
                 val (rx, ry) = defaultAnchorLocked()
                 val maxStepX = ((bounds.maxX - bounds.minX) * 0.42f).coerceAtLeast(32f)
                 val maxStepY = ((bounds.maxY - bounds.minY) * 0.42f).coerceAtLeast(32f)

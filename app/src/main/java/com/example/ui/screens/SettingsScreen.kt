@@ -95,6 +95,7 @@ fun SettingsScreen(
     onSetHaptics: (Boolean) -> Unit,
     onSetShowRipples: (Boolean) -> Unit,
     onSetHighPolling: (Boolean) -> Unit,
+    onSetMouseProcessingRateHz: (Int) -> Unit = {},
     onSetHidePointerInViewMode: (Boolean) -> Unit,
     onSetMouseModeToggleHotkey: (Int, String) -> Unit,
     onSetEnableEvdevCapture: (Boolean) -> Unit,
@@ -214,6 +215,11 @@ fun SettingsScreen(
                                 text = "Events In: ${diagnostics.eventsCaptured} • Touches Out: ${diagnostics.injectionsSent}",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = KfTextPrimary
+                            )
+                            Text(
+                                text = "Rate Cap: ${diagnostics.processingRateHz} Hz • Mouse In: ${if (diagnostics.observedMouseHz > 0) "${diagnostics.observedMouseHz} Hz" else "Idle"}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = KfCyanAccent
                             )
                             Text(
                                 text = "OS Cursor: ${diagnostics.systemCursorState.label} • Custom: ${if (diagnostics.customCursorVisible) "Visible" else "Hidden"}",
@@ -419,7 +425,87 @@ fun SettingsScreen(
                         )
                     }
                     SettingsToggleRow("Auto-Start Overlay on Launch", "Show floating edit bubble immediately when launching a game", preferences.autoStartOverlayOnLaunch, onSetAutoStartOverlay)
-                    SettingsToggleRow("High Polling Mode", "Low-latency mouse look delta updates", preferences.highPollingMode, onSetHighPolling)
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        val rateHz = preferences.mouseProcessingRateHz.coerceIn(
+                            AppPreferences.MIN_PROCESSING_RATE_HZ,
+                            AppPreferences.MAX_PROCESSING_RATE_HZ
+                        )
+                        val intervalMsText = String.format(java.util.Locale.US, "%.1f", 1000f / rateHz.toFloat())
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Keymapper Processing Rate",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = KfTextPrimary
+                                )
+                                Text(
+                                    text = "Dispatch cadence up to 1000 Hz (separate from hardware mouse polling; extra events coalesce cleanly)",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = KfTextSecondary
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Surface(
+                                color = KfMidnight,
+                                shape = RoundedCornerShape(8.dp),
+                                border = BorderStroke(1.dp, KfCyanAccent.copy(alpha = 0.55f))
+                            ) {
+                                Text(
+                                    text = "$rateHz Hz • $intervalMsText ms",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = KfCyanAccent,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
+                                )
+                            }
+                        }
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            AppPreferences.PROCESSING_RATE_PRESETS_HZ.forEach { presetHz ->
+                                val selected = rateHz == presetHz
+                                Surface(
+                                    onClick = { onSetMouseProcessingRateHz(presetHz) },
+                                    color = if (selected) KfIndigoPrimary else KfPanelElevated,
+                                    shape = RoundedCornerShape(8.dp),
+                                    border = BorderStroke(1.dp, if (selected) KfCyanAccent else KfOutlineSubtle),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(48.dp)
+                                        .testTag("processing_rate_chip_$presetHz")
+                                ) {
+                                    Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 4.dp)) {
+                                        Text(
+                                            text = if (presetHz == 1000) "1000 Hz" else "$presetHz Hz",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = KfTextPrimary,
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 1
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        Slider(
+                            value = rateHz.toFloat(),
+                            onValueChange = { raw ->
+                                val snapped = ((raw / 25f).roundToInt() * 25).coerceIn(
+                                    AppPreferences.MIN_PROCESSING_RATE_HZ,
+                                    AppPreferences.MAX_PROCESSING_RATE_HZ
+                                )
+                                onSetMouseProcessingRateHz(snapped)
+                            },
+                            valueRange = AppPreferences.MIN_PROCESSING_RATE_HZ.toFloat()..AppPreferences.MAX_PROCESSING_RATE_HZ.toFloat(),
+                            steps = 34,
+                            colors = SliderDefaults.colors(thumbColor = KfTextPrimary, activeTrackColor = KfCyanAccent),
+                            modifier = Modifier.testTag("processing_rate_slider")
+                        )
+                    }
                     SettingsToggleRow("Show Touch Ripples", "Highlight triggered nodes inside Test Mode", preferences.showTouchRipples, onSetShowRipples)
                     SettingsToggleRow("Haptic Feedback", "Subtle vibration when snapping overlay nodes", preferences.hapticsEnabled, onSetHaptics)
                 }

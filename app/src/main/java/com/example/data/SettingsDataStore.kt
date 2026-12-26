@@ -29,6 +29,7 @@ class SettingsDataStore(private val context: Context) {
         val TOUCH_RIPPLES = booleanPreferencesKey("show_touch_ripples")
         val AUTO_START_OVERLAY = booleanPreferencesKey("auto_start_overlay")
         val HIGH_POLLING = booleanPreferencesKey("high_polling_mode")
+        val MOUSE_PROCESSING_RATE_HZ = intPreferencesKey("mouse_processing_rate_hz")
         val HIDE_POINTER_VIEW_MODE = booleanPreferencesKey("hide_pointer_view_mode")
         val CUSTOM_CURSOR_ENABLED = booleanPreferencesKey("custom_cursor_enabled")
         val CUSTOM_CURSOR_STYLE = stringPreferencesKey("custom_cursor_style")
@@ -56,7 +57,10 @@ class SettingsDataStore(private val context: Context) {
             hapticsEnabled = prefs[Keys.HAPTICS] ?: true,
             showTouchRipples = prefs[Keys.TOUCH_RIPPLES] ?: true,
             autoStartOverlayOnLaunch = prefs[Keys.AUTO_START_OVERLAY] ?: true,
-            highPollingMode = prefs[Keys.HIGH_POLLING] ?: true,
+            highPollingMode = (prefs[Keys.MOUSE_PROCESSING_RATE_HZ]?.let { it >= 250 } ?: prefs[Keys.HIGH_POLLING] ?: true),
+            mouseProcessingRateHz = (prefs[Keys.MOUSE_PROCESSING_RATE_HZ]
+                ?: if (prefs[Keys.HIGH_POLLING] != false) 500 else 125)
+                .coerceIn(AppPreferences.MIN_PROCESSING_RATE_HZ, AppPreferences.MAX_PROCESSING_RATE_HZ),
             hideMousePointerInViewMode = prefs[Keys.HIDE_POINTER_VIEW_MODE] ?: true,
             customCursorEnabled = prefs[Keys.CUSTOM_CURSOR_ENABLED] ?: true,
             customCursorStyle = runCatching {
@@ -105,7 +109,18 @@ class SettingsDataStore(private val context: Context) {
     }
 
     suspend fun setHighPollingMode(enabled: Boolean) {
-        context.dataStore.edit { it[Keys.HIGH_POLLING] = enabled }
+        context.dataStore.edit {
+            it[Keys.HIGH_POLLING] = enabled
+            it[Keys.MOUSE_PROCESSING_RATE_HZ] = if (enabled) 500 else 125
+        }
+    }
+
+    suspend fun setMouseProcessingRateHz(rateHz: Int) {
+        val clamped = rateHz.coerceIn(AppPreferences.MIN_PROCESSING_RATE_HZ, AppPreferences.MAX_PROCESSING_RATE_HZ)
+        context.dataStore.edit {
+            it[Keys.MOUSE_PROCESSING_RATE_HZ] = clamped
+            it[Keys.HIGH_POLLING] = clamped >= 250
+        }
     }
 
     suspend fun setHideMousePointerInViewMode(enabled: Boolean) {

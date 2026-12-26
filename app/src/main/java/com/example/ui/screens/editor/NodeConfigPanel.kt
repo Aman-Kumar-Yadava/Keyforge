@@ -44,6 +44,7 @@ import com.example.data.model.AimScopeConfig
 import com.example.data.model.ComponentType
 import com.example.data.model.FireViewConfig
 import com.example.data.model.FpsViewConfig
+import com.example.data.model.FreeLookConfig
 import com.example.data.model.HoldConfig
 import com.example.data.model.InputBridgeDiagnostics
 import com.example.data.model.KeyNode
@@ -78,7 +79,8 @@ fun NodeConfigPanel(
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
     diagnostics: InputBridgeDiagnostics? = null,
-    hasSeparateViewNode: Boolean = false
+    hasSeparateViewNode: Boolean = false,
+    hasAnyViewReference: Boolean = hasSeparateViewNode
 ) {
     val config = remember(node) { node.resolveControlConfig() }
     var captureTarget by remember { mutableStateOf<String?>(null) }
@@ -158,6 +160,13 @@ fun NodeConfigPanel(
                 is FireViewConfig -> FireViewSettingsPanel(
                     config = config,
                     hasSeparateViewNode = hasSeparateViewNode,
+                    onChange = { next -> onUpdate { it.withControlConfig(next) } },
+                    onRequestCapture = { captureTarget = it },
+                    onShowHelp = { t, m -> helpMessage = t to m }
+                )
+                is FreeLookConfig -> FreeLookSettingsPanel(
+                    config = config,
+                    hasViewReference = hasAnyViewReference,
                     onChange = { next -> onUpdate { it.withControlConfig(next) } },
                     onRequestCapture = { captureTarget = it },
                     onShowHelp = { t, m -> helpMessage = t to m }
@@ -350,6 +359,7 @@ fun NodeConfigPanel(
                 "fireViewTrigger" -> "Capture Fire Trigger for Fire + View"
                 "fireViewToggleMode" -> "Set View Mode Toggle Hotkey"
                 "fireViewReset" -> "Set Reset View Hotkey"
+                "freeLookTrigger" -> "Set Free Look (Eye) Trigger Hotkey"
                 else -> "Assign Key / Mouse (${node.label})"
             },
             allowMouseMove = target == "viewInput" || target == "fireViewLook",
@@ -376,6 +386,7 @@ fun NodeConfigPanel(
                             "fireViewReset" -> current.withControlConfig(curCfg.copy(resetViewHotkey = label))
                             else -> current.withControlConfig(curCfg.copy(hotkeyCode = code, hotkeyLabel = label))
                         }
+                        is FreeLookConfig -> current.withControlConfig(curCfg.copy(hotkeyCode = code, hotkeyLabel = label))
                         is TapConfig -> current.withControlConfig(curCfg.copy(hotkeyCode = code, hotkeyLabel = label))
                         is HoldConfig -> current.withControlConfig(curCfg.copy(hotkeyCode = code, hotkeyLabel = label))
                         is RepeatedTapConfig -> current.withControlConfig(curCfg.copy(hotkeyCode = code, hotkeyLabel = label))

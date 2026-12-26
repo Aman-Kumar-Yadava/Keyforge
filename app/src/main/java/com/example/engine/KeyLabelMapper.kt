@@ -60,4 +60,42 @@ object KeyLabelMapper {
         MotionEvent.BUTTON_FORWARD -> CODE_MOUSE_SIDE_2
         else -> null
     }
+
+    fun keyCodeForLabel(rawLabel: String): Int? {
+        val label = rawLabel.trim()
+        if (label.isEmpty() || label.equals("Unset", ignoreCase = true)) return null
+        return when (label.lowercase()) {
+            "mouse-l", "left-click", "lmb" -> CODE_MOUSE_LEFT
+            "mouse-r", "right-click", "rmb" -> CODE_MOUSE_RIGHT
+            "mouse-m", "middle-click", "mmb" -> CODE_MOUSE_MIDDLE
+            "scroll-u", "scroll-up", "wheel-up" -> CODE_SCROLL_UP
+            "scroll-d", "scroll-down", "wheel-down" -> CODE_SCROLL_DOWN
+            "mouse-4", "mouse-side-1" -> CODE_MOUSE_SIDE_1
+            "mouse-5", "mouse-side-2" -> CODE_MOUSE_SIDE_2
+            "mouse-move", "mousemove" -> CODE_MOUSE_MOVE
+            "l-ctrl", "ctrl" -> KeyEvent.KEYCODE_CTRL_LEFT
+            "r-ctrl" -> KeyEvent.KEYCODE_CTRL_RIGHT
+            "l-alt", "alt" -> KeyEvent.KEYCODE_ALT_LEFT
+            "r-alt" -> KeyEvent.KEYCODE_ALT_RIGHT
+            "l-shift", "shift" -> KeyEvent.KEYCODE_SHIFT_LEFT
+            "r-shift" -> KeyEvent.KEYCODE_SHIFT_RIGHT
+            "space" -> KeyEvent.KEYCODE_SPACE
+            "return", "enter" -> KeyEvent.KEYCODE_ENTER
+            "esc", "escape" -> KeyEvent.KEYCODE_ESCAPE
+            "tab" -> KeyEvent.KEYCODE_TAB
+            "caps", "capslock", "caps-lock" -> KeyEvent.KEYCODE_CAPS_LOCK
+            "bksp", "backspace" -> KeyEvent.KEYCODE_DEL
+            "~" -> KeyEvent.KEYCODE_GRAVE
+            "up" -> KeyEvent.KEYCODE_DPAD_UP
+            "down" -> KeyEvent.KEYCODE_DPAD_DOWN
+            "left" -> KeyEvent.KEYCODE_DPAD_LEFT
+            "right" -> KeyEvent.KEYCODE_DPAD_RIGHT
+            else -> {
+                val upper = label.uppercase().replace("-", "_")
+                val candidate = if (upper.startsWith("KEYCODE_")) upper else "KEYCODE_$upper"
+                val code = KeyEvent.keyCodeFromString(candidate)
+                if (code != KeyEvent.KEYCODE_UNKNOWN) code else null
+            }
+        }
+    }
 }

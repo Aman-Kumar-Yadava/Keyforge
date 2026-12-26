@@ -14,6 +14,7 @@ import com.example.data.model.CustomCursorStyle
 import com.example.data.model.EnginePreference
 import com.example.data.model.FireViewConfig
 import com.example.data.model.FpsViewConfig
+import com.example.data.model.FreeLookConfig
 import com.example.data.model.GameEntry
 import com.example.data.model.InputBridgeDiagnostics
 import com.example.data.model.InputDeviceInfo
@@ -394,6 +395,9 @@ class MainViewModel(
                 is FireViewConfig -> node.withControlConfig(
                     cfg.copy(hotkeyCode = code, hotkeyLabel = label)
                 )
+                is FreeLookConfig -> node.withControlConfig(
+                    cfg.copy(hotkeyCode = code, hotkeyLabel = label)
+                )
                 is com.example.data.model.SwipeConfig -> node.withControlConfig(
                     cfg.copy(hotkeyCode = code, hotkeyLabel = label)
                 )
@@ -537,10 +541,27 @@ class MainViewModel(
     fun exportEditorProfileJson(onJsonReady: (String, String) -> Unit) {
         val state = _editorState.value
         viewModelScope.launch {
-            repository.saveProfileNodes(state.profileId, state.nodes, state.overlayOpacity, state.showKeyLabels)
-            repository.exportProfileJson(state.profileId)
-                .onSuccess { json -> onJsonReady(state.profileName, json) }
-                .onFailure { _statusBannerMessage.value = "Export failed: ${it.message}" }
+            if (state.profileId > 0L) {
+                repository.saveProfileNodes(
+                    profileId = state.profileId,
+                    nodes = state.nodes,
+                    overlayOpacity = state.overlayOpacity,
+                    showKeyLabels = state.showKeyLabels
+                )
+                _editorState.value = _editorState.value.copy(hasUnsavedChanges = false)
+                repository.exportProfileJson(state.profileId)
+                    .onSuccess { json -> onJsonReady(state.profileName, json) }
+                    .onFailure { _statusBannerMessage.value = "Export failed: ${it.message}" }
+            } else {
+                val unsavedProfile = KeymapProfile(
+                    gamePackageName = state.gamePackageName.ifBlank { "com.unknown.game" },
+                    name = state.profileName.ifBlank { "KeyForge Layout" },
+                    overlayOpacity = state.overlayOpacity,
+                    showKeyLabels = state.showKeyLabels,
+                    nodes = state.nodes
+                )
+                onJsonReady(unsavedProfile.name, com.example.data.ProfileSerializer.exportToJson(unsavedProfile))
+            }
         }
     }
 
@@ -552,29 +573,51 @@ class MainViewModel(
         }
     }
 
-    fun importProfileJson(json: String, targetPackageName: String?, onSuccess: (Long) -> Unit = {}) {
+    fun importProfileJson(
+        json: String,
+        targetPackageName: String?,
+        onResult: (Result<Long>) -> Unit = {}
+    ) {
         viewModelScope.launch {
-            repository.importProfileJson(json, targetPackageName)
-                .onSuccess { id ->
-                    _statusBannerMessage.value = "Profile imported successfully."
-                    if (_editorState.value.profileId > 0L) {
-                        val imported = repository.getProfileWithNodes(id)
-                        if (imported != null) {
-                            _editorState.value = _editorState.value.copy(
-                                nodes = imported.nodes,
-                                overlayOpacity = imported.overlayOpacity,
-                                selectedNodeIndex = null,
-                                isConfigPanelOpen = false,
-                                hasUnsavedChanges = true
-                            )
-                        }
-                    }
-                    onSuccess(id)
-                }
-                .onFailure {
-                    _statusBannerMessage.value = "Invalid keymap JSON format."
-                }
+            val result = repository.importProfileJson(json, targetPackageName)
+            result.onSuccess { id ->
+                val imported = repository.getProfileWithNodes(id)
+                val count = imported?.nodes?.size ?: 0
+                val title = imported?.name ?: "Profile"
+                _statusBannerMessage.value = "Imported \"$title\" ($count controls)."
+            }.onFailure { err ->
+                _statusBannerMessage.value = err.message ?: "Invalid keymap JSON format."
+            }
+            onResult(result)
         }
+    }
+
+    fun importJsonIntoEditor(
+        json: String,
+        onResult: (Result<Int>) -> Unit = {}
+    ) {
+        val state = _editorState.value
+        val result = com.example.data.ProfileSerializer.importFromJson(
+            json = json,
+            targetPackageName = state.gamePackageName.takeIf { it.isNotBlank() }
+        ).map { parsed ->
+            _editorState.value = _editorState.value.copy(
+                nodes = parsed.nodes,
+                overlayOpacity = parsed.overlayOpacity,
+                showKeyLabels = parsed.showKeyLabels,
+                selectedNodeIndex = null,
+                isConfigPanelOpen = false,
+                pendingCaptureNodeIndex = null,
+                isTestMode = false,
+                hasUnsavedChanges = true
+            )
+            _statusBannerMessage.value =
+                "Loaded \"${parsed.name}\" (${parsed.nodes.size} controls) into editor. Tap Save to apply."
+            parsed.nodes.size
+        }.onFailure { err ->
+            _statusBannerMessage.value = err.message ?: "Invalid keymap JSON format."
+        }
+        onResult(result)
     }
 
     fun applyTemplateToGame(template: PresetTemplate, game: GameEntry) {
@@ -600,12 +643,30 @@ class MainViewModel(
     }
 
     fun shareJsonIntent(context: Context, title: String, json: String) {
-        val intent = Intent(Intent.ACTION_SEND).apply {
-            type = "text/plain"
-            putExtra(Intent.EXTRA_SUBJECT, "KeyForge Profile: $title")
-            putExtra(Intent.EXTRA_TEXT, json)
+        val shareIntent = runCatching {
+            val exportDir = java.io.File(context.cacheDir, "exports").apply { mkdirs() }
+            val file = java.io.File(exportDir, com.example.data.ProfileSerializer.suggestedFileName(title))
+            file.writeText(json, Charsets.UTF_8)
+            val uri = androidx.core.content.FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.fileprovider",
+                file
+            )
+            Intent(Intent.ACTION_SEND).apply {
+                type = "application/json"
+                putExtra(Intent.EXTRA_SUBJECT, "KeyForge Profile: $title")
+                putExtra(Intent.EXTRA_STREAM, uri)
+                clipData = android.content.ClipData.newRawUri("KeyForge Profile", uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+        }.getOrElse {
+            Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_SUBJECT, "KeyForge Profile: $title")
+                putExtra(Intent.EXTRA_TEXT, json)
+            }
         }
-        context.startActivity(Intent.createChooser(intent, "Share Keymap Profile"))
+        context.startActivity(Intent.createChooser(shareIntent, "Share Keymap Profile"))
     }
 
     // Settings updates
@@ -637,7 +698,18 @@ class MainViewModel(
     }
 
     fun setHighPolling(enabled: Boolean) {
-        viewModelScope.launch { settingsStore.setHighPollingMode(enabled) }
+        viewModelScope.launch {
+            settingsStore.setHighPollingMode(enabled)
+            inputBridge.setProcessingRateHz(if (enabled) 500 else 125)
+        }
+    }
+
+    fun setMouseProcessingRateHz(rateHz: Int) {
+        val clamped = rateHz.coerceIn(AppPreferences.MIN_PROCESSING_RATE_HZ, AppPreferences.MAX_PROCESSING_RATE_HZ)
+        inputBridge.setProcessingRateHz(clamped)
+        viewModelScope.launch {
+            settingsStore.setMouseProcessingRateHz(clamped)
+        }
     }
 
     fun setHideMousePointerInViewMode(enabled: Boolean) {

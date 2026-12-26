@@ -30,7 +30,6 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -50,6 +49,8 @@ import com.example.data.model.GameEntry
 import com.example.data.model.KeymapProfile
 import com.example.data.model.PresetTemplate
 import com.example.ui.components.CyberOutlinedActionChip
+import com.example.ui.components.KeymapExportDialog
+import com.example.ui.components.KeymapImportDialog
 import com.example.ui.components.colorForNodeTag
 import com.example.ui.theme.KfCyanAccent
 import com.example.ui.theme.KfEmeraldConnected
@@ -68,14 +69,16 @@ fun ProfilesScreen(
     profiles: List<KeymapProfile>,
     onActivateProfile: (KeymapProfile) -> Unit,
     onEditProfile: (KeymapProfile, String) -> Unit,
-    onShareProfile: (KeymapProfile) -> Unit,
+    onExportProfile: (KeymapProfile, (String, String) -> Unit) -> Unit,
+    onShareJsonFile: (String, String) -> Unit,
     onDeleteProfile: (KeymapProfile) -> Unit,
     onApplyTemplate: (PresetTemplate, GameEntry) -> Unit,
-    onImportJson: (String, String?) -> Unit,
+    onImportJson: (String, String?, (Result<Long>) -> Unit) -> Unit,
+    onShowMessage: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
     var showImportDialog by remember { mutableStateOf(false) }
-    var importText by remember { mutableStateOf("") }
+    var exportPayload by remember { mutableStateOf<Pair<String, String>?>(null) }
     var pendingTemplate by remember { mutableStateOf<PresetTemplate?>(null) }
 
     val gameNames = remember(games) { games.associateBy { it.packageName } }
@@ -276,8 +279,12 @@ fun ProfilesScreen(
                         IconButton(onClick = { onEditProfile(profile, gameLabel) }) {
                             Icon(Icons.Rounded.Edit, contentDescription = "Edit profile", tint = KfCyanAccent, modifier = Modifier.size(18.dp))
                         }
-                        IconButton(onClick = { onShareProfile(profile) }) {
-                            Icon(Icons.Rounded.Share, contentDescription = "Share profile JSON", tint = KfTextPrimary, modifier = Modifier.size(18.dp))
+                        IconButton(onClick = {
+                            onExportProfile(profile) { title, json ->
+                                exportPayload = title to json
+                            }
+                        }) {
+                            Icon(Icons.Rounded.Share, contentDescription = "Export profile JSON", tint = KfTextPrimary, modifier = Modifier.size(18.dp))
                         }
                         IconButton(onClick = { onDeleteProfile(profile) }) {
                             Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete profile", tint = KfTextSecondary, modifier = Modifier.size(18.dp))
@@ -290,33 +297,23 @@ fun ProfilesScreen(
     }
 
     if (showImportDialog) {
-        AlertDialog(
-            onDismissRequest = { showImportDialog = false },
-            containerColor = KfPanelSurface,
-            title = { Text("Import KeyForge Profile JSON", color = KfTextPrimary) },
-            text = {
-                OutlinedTextField(
-                    value = importText,
-                    onValueChange = { importText = it },
-                    placeholder = { Text("Paste exported JSON here…") },
-                    minLines = 5,
-                    maxLines = 8,
-                    modifier = Modifier.fillMaxWidth()
-                )
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        val targetPkg = games.firstOrNull()?.packageName
-                        onImportJson(importText, targetPkg)
-                        showImportDialog = false
-                        importText = ""
-                    }
-                ) { Text("Import") }
-            },
-            dismissButton = {
-                TextButton(onClick = { showImportDialog = false }) { Text("Cancel") }
+        KeymapImportDialog(
+            title = "Import KeyForge Profile JSON",
+            games = games,
+            onDismiss = { showImportDialog = false },
+            onConfirmImport = { json, targetPkg, onResult ->
+                onImportJson(json, targetPkg) { res -> onResult(res) }
             }
+        )
+    }
+
+    exportPayload?.let { (title, json) ->
+        KeymapExportDialog(
+            profileTitle = title,
+            json = json,
+            onDismiss = { exportPayload = null },
+            onShareFile = { onShareJsonFile(title, json) },
+            onShowMessage = onShowMessage
         )
     }
 

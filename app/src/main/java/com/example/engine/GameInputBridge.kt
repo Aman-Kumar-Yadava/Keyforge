@@ -9,6 +9,8 @@ import com.example.data.model.AimScopeMode
 import com.example.data.model.ComponentType
 import com.example.data.model.FireViewConfig
 import com.example.data.model.FpsViewConfig
+import com.example.data.model.FreeLookConfig
+import com.example.data.model.FreeLookMode
 import com.example.data.model.HoldBehavior
 import com.example.data.model.HoldConfig
 import com.example.data.model.InputBridgeDiagnostics
@@ -122,6 +124,8 @@ class GameInputBridge(
     @Volatile
     private var highPollingMode: Boolean = true
     @Volatile
+    private var mouseProcessingRateHz: Int = com.example.data.model.AppPreferences().mouseProcessingRateHz
+    @Volatile
     private var isGameInForeground: Boolean = false
     @Volatile
     private var preferredKeyboardPath: String? = null
@@ -138,7 +142,12 @@ class GameInputBridge(
 
     private val lastCooldownTriggerMsByOwner = ConcurrentHashMap<String, Long>()
 
-    private var lastLookFlushMs = 0L
+    private val usesWallClock: Boolean = clockMs === DEFAULT_CLOCK_MS
+    private var lastLookFlushNs = 0L
+    @Volatile
+    private var viewIdleDeadlineNs = 0L
+    @Volatile
+    private var lastViewIdleSeq = 0L
     private var isScopeSwitched = false
     private var scopeToggleLatched = false
     private var viewPressDelaySatisfied = false
@@ -163,6 +172,17 @@ class GameInputBridge(
     @Volatile
     private var activeMovementConfig: MovementConfig? = null
     private val mouseDevicePaths = ConcurrentHashMap.newKeySet<String>()
+    private val synDelimitedDevices = ConcurrentHashMap.newKeySet<String>()
+    private var pendingCursorFrameSync: Boolean = false
+    private val cursorDragInFlight = AtomicBoolean(false)
+    private val pendingTelemetryEvents = AtomicInteger(0)
+    private val pendingTelemetryInjections = AtomicInteger(0)
+    @Volatile
+    private var lastDiagnosticsEmitNs: Long = 0L
+    private var rateWindowStartNs: Long = 0L
+    private var rateWindowPackets: Int = 0
+    @Volatile
+    private var measuredMouseHz: Int = 0
     private val viewMoveSeq = AtomicLong(0L)
     private val lookFlushLock = Any()
     private val viewDispatchInFlight = AtomicBoolean(false)
@@ -177,6 +197,19 @@ class GameInputBridge(
     @Volatile
     private var fireViewOwnerNode: KeyNode? = null
     private val fireViewSeq = AtomicLong(0L)
+    @Volatile
+    private var freeLookDesired: Boolean = false
+    @Volatile
+    private var freeLookToggleLatched: Boolean = false
+    @Volatile
+    private var freeLookActive: Boolean = false
+    @Volatile
+    private var freeLookTriggerCode: Int = 0
+    @Volatile
+    private var freeLookTriggerLabel: String = ""
+    @Volatile
+    private var freeLookOwnerNode: KeyNode? = null
+    private val freeLookSeq = AtomicLong(0L)
 
     init {
         dispatcher.setInjectionAllowed(false)
@@ -274,7 +307,8 @@ class GameInputBridge(
         toggleKeyCode: Int,
         hidePointerInViewMode: Boolean = this.hidePointerInViewMode,
         highPollingMode: Boolean = this.highPollingMode,
-        density: Float = this.screenDensity
+        density: Float = this.screenDensity,
+        processingRateHz: Int? = null
     ) {
         nodes = newNodes
         synchronized(lastCooldownTriggerMsByOwner) {
@@ -285,10 +319,18 @@ class GameInputBridge(
         screenDensity = density
         modeToggleKeyCode = toggleKeyCode
         this.hidePointerInViewMode = hidePointerInViewMode
-        this.highPollingMode = highPollingMode
+        val effectiveRate = (processingRateHz ?: if (highPollingMode) this.mouseProcessingRateHz.coerceAtLeast(250) else 125)
+            .coerceIn(com.example.data.model.AppPreferences.MIN_PROCESSING_RATE_HZ, com.example.data.model.AppPreferences.MAX_PROCESSING_RATE_HZ)
+        this.mouseProcessingRateHz = effectiveRate
+        this.highPollingMode = effectiveRate >= 250
 
         val viewCfg = activeViewConfig()
         viewAimEngine.configureFromConfig(screenWidth, screenHeight, viewCfg)
+        if ((freeLookDesired || freeLookActive) &&
+            newNodes.none { it.enabled && it.componentType == ComponentType.FREE_LOOK }
+        ) {
+            deactivateFreeLook(resumeView = isGameInForeground && mouseModeMachine.isViewAimActive)
+        }
         val moveCfg = activeMovementNode()?.resolveControlConfig() as? MovementConfig
         activeMovementConfig = moveCfg
         keyboardState.configureMovement(moveCfg)
@@ -304,7 +346,20 @@ class GameInputBridge(
         syncSystemCursorVisibility()
         refreshGrabDiagnostics()
         emitCursorSnapshot()
+        updateDiagnostics { it.copy(processingRateHz = effectiveRate) }
     }
+
+    fun setProcessingRateHz(rateHz: Int) {
+        val clamped = rateHz.coerceIn(
+            com.example.data.model.AppPreferences.MIN_PROCESSING_RATE_HZ,
+            com.example.data.model.AppPreferences.MAX_PROCESSING_RATE_HZ
+        )
+        mouseProcessingRateHz = clamped
+        highPollingMode = clamped >= 250
+        updateDiagnostics { it.copy(processingRateHz = clamped) }
+    }
+
+    fun getProcessingRateHz(): Int = mouseProcessingRateHz
 
     fun setHidePointerInViewMode(enabled: Boolean) {
         hidePointerInViewMode = enabled
@@ -385,6 +440,7 @@ class GameInputBridge(
             viewPressDelaySatisfied = false
             viewHoldKeyActive = false
             clearFireViewStateLocked()
+            clearFreeLookStateLocked()
             viewMoveSeq.incrementAndGet()
             viewIdleJob?.cancel()
             viewTrailingFlushJob?.cancel()
@@ -406,6 +462,7 @@ class GameInputBridge(
             viewTrailingFlushJob?.cancel()
             viewHoldKeyActive = false
             clearFireViewStateLocked()
+            clearFreeLookStateLocked()
             viewMoveSeq.incrementAndGet()
             keyboardState.clearAll()
             dispatcher.stopAll()
@@ -426,6 +483,7 @@ class GameInputBridge(
 
     fun onDeviceDisconnected(device: InputDeviceInfo) {
         val devKey = device.evdevPath ?: device.descriptor
+        synDelimitedDevices.remove(devKey)
         val (releasedKeys, joyVec) = keyboardState.onDeviceDisconnected(devKey)
         // Also clear default bucket if key events came without device path (direct KeyEvent path)
         val (defaultReleased, finalVec) = if (releasedKeys.isEmpty()) {
@@ -445,6 +503,12 @@ class GameInputBridge(
         val fireViewCodeDisc = fireViewTriggerCode
         if (fireViewActive && (device.isMouse || (fireViewCodeDisc != 0 && allReleased.contains(fireViewCodeDisc)))) {
             deactivateFireView(resumeView = false)
+        }
+        val freeLookCodeDisc = freeLookTriggerCode
+        if ((freeLookActive || freeLookDesired) &&
+            (device.isMouse || (freeLookCodeDisc != 0 && allReleased.contains(freeLookCodeDisc)))
+        ) {
+            deactivateFreeLook(resumeView = false)
         }
         if (device.isMouse || (viewBindCodeDisc != 0 && viewBindCodeDisc != KeyLabelMapper.CODE_MOUSE_MOVE && allReleased.contains(viewBindCodeDisc))) {
             viewHoldKeyActive = false
@@ -489,6 +553,7 @@ class GameInputBridge(
         viewPressDelaySatisfied = false
         viewHoldKeyActive = false
         clearFireViewStateLocked()
+        clearFreeLookStateLocked()
         viewMoveSeq.incrementAndGet()
         viewIdleJob?.cancel()
         viewTrailingFlushJob?.cancel()
@@ -527,13 +592,16 @@ class GameInputBridge(
     private fun applyModeTransition(res: ModeTransitionResult) {
         if (res.clearPendingDeltas) {
             clearFireViewStateLocked()
+            clearFreeLookStateLocked()
             viewAimEngine.clearPendingDeltas()
             viewPressDelaySatisfied = false
         }
         if (res.releaseViewPointer) {
             viewIdleJob?.cancel()
             clearFireViewStateLocked()
+            clearFreeLookStateLocked()
             dispatcher.releaseFireView()
+            dispatcher.releaseFreeLook()
             dispatcher.releaseViewPointer()
         }
         if (res.resetViewAnchor) {
@@ -892,6 +960,11 @@ class GameInputBridge(
         }
         viewIdleJob?.cancel()
         viewTrailingFlushJob?.cancel()
+        synDelimitedDevices.clear()
+        pendingCursorFrameSync = false
+        rateWindowPackets = 0
+        rateWindowStartNs = 0L
+        measuredMouseHz = 0
         dispatcher.stopAll()
         keyboardState.clearAll()
         viewAimEngine.clearPendingDeltas()
@@ -900,12 +973,13 @@ class GameInputBridge(
         viewPressDelaySatisfied = false
         viewHoldKeyActive = false
         clearFireViewStateLocked()
+        clearFreeLookStateLocked()
         viewMoveSeq.incrementAndGet()
         captureJob?.cancel()
         captureJob = null
         runCatching { captureProcess?.destroy() }
         captureProcess = null
-        updateDiagnostics { it.copy(isCapturing = false, activeSlots = 0, heldKeyCount = 0) }
+        updateDiagnostics { it.copy(isCapturing = false, activeSlots = 0, heldKeyCount = 0, observedMouseHz = 0) }
     }
 
     fun onCapturedMouseDelta(dx: Float, dy: Float) {
@@ -1025,12 +1099,13 @@ class GameInputBridge(
                 mouseDevicePaths.add(devicePath)
                 if (preferredMousePath != null && devicePath != preferredMousePath) return
                 val raw = parseEvdevValue(evVal) ?: return
+                val deferToSyn = synDelimitedDevices.contains(devicePath)
                 when (evCode) {
                     "REL_X" -> {
-                        handleRelativeMouseDelta(raw.toFloat(), 0f)
+                        handleRelativeMouseDelta(raw.toFloat(), 0f, deferFlushToSyn = deferToSyn)
                     }
                     "REL_Y" -> {
-                        handleRelativeMouseDelta(0f, raw.toFloat())
+                        handleRelativeMouseDelta(0f, raw.toFloat(), deferFlushToSyn = deferToSyn)
                     }
                     "REL_WHEEL", "REL_WHEEL_HI_RES" -> if (raw != 0) {
                         val scrollCode = if (raw > 0) KeyLabelMapper.CODE_SCROLL_UP else KeyLabelMapper.CODE_SCROLL_DOWN
@@ -1046,25 +1121,38 @@ class GameInputBridge(
                 if (preferredMousePath != null && devicePath != preferredMousePath) return
                 val absVal = parseEvdevValue(evVal) ?: return
                 mouseDevicePaths.add(devicePath)
+                val deferToSyn = synDelimitedDevices.contains(devicePath)
                 if (evCode == "ABS_X") {
                     val prev = lastAbsXByDevice.put(devicePath, absVal)
                     if (prev != null) {
                         val dx = (absVal - prev).coerceIn(-250, 250)
-                        if (dx != 0) handleRelativeMouseDelta(dx.toFloat(), 0f)
+                        if (dx != 0) handleRelativeMouseDelta(dx.toFloat(), 0f, deferFlushToSyn = deferToSyn)
                     }
                 } else {
                     val prev = lastAbsYByDevice.put(devicePath, absVal)
                     if (prev != null) {
                         val dy = (absVal - prev).coerceIn(-250, 250)
-                        if (dy != 0) handleRelativeMouseDelta(0f, dy.toFloat())
+                        if (dy != 0) handleRelativeMouseDelta(0f, dy.toFloat(), deferFlushToSyn = deferToSyn)
                     }
                 }
             }
             "EV_SYN" -> {
                 when (evCode) {
                     "SYN_DROPPED" -> handleSynDropped(devicePath)
-                    "SYN_REPORT" -> if (viewAimEngine.hasPendingDelta()) {
-                        flushMouseLookIfReady()
+                    "SYN_REPORT" -> {
+                        if (mouseDevicePaths.contains(devicePath) || preferredMousePath == devicePath) {
+                            synDelimitedDevices.add(devicePath)
+                            recordMouseSynPacket()
+                        }
+                        if (pendingCursorFrameSync) {
+                            pendingCursorFrameSync = false
+                            val snap = customCursorEngine.snapshot()
+                            customCursorListener?.invoke(snap)
+                            dispatchCoalescedCursorClickMove(snap.xPx, snap.yPx)
+                        }
+                        if (viewAimEngine.hasPendingDelta()) {
+                            flushMouseLookIfReady()
+                        }
                     }
                 }
             }
@@ -1082,19 +1170,59 @@ class GameInputBridge(
             ?: rawText.toIntOrNull()
     }
 
-    private fun handleRelativeMouseDelta(dx: Float, dy: Float) {
+    private fun currentClockNs(): Long =
+        if (usesWallClock) System.nanoTime() else clockMs() * 1_000_000L
+
+    private fun recordMouseSynPacket() {
+        val nowNs = currentClockNs()
+        if (rateWindowStartNs == 0L) {
+            rateWindowStartNs = nowNs
+            rateWindowPackets = 1
+            return
+        }
+        rateWindowPackets++
+        val elapsedNs = nowNs - rateWindowStartNs
+        if (elapsedNs >= 250_000_000L) {
+            val hz = ((rateWindowPackets.toLong() * 1_000_000_000L) / elapsedNs).toInt().coerceIn(0, 8000)
+            measuredMouseHz = hz
+            rateWindowStartNs = nowNs
+            rateWindowPackets = 0
+        }
+    }
+
+    private fun dispatchCoalescedCursorClickMove(xPx: Float, yPx: Float) {
+        if (dispatcher.slotAllocator.get(InputDispatcher.OWNER_CURSOR_CLICK) == null) return
+        if (!cursorDragInFlight.compareAndSet(false, true)) return
+        commandScope.launch {
+            try {
+                if (!isGameInForeground) return@launch
+                val snap = customCursorEngine.snapshot()
+                dispatcher.pointerMove(InputDispatcher.OWNER_CURSOR_CLICK, snap.xPx, snap.yPx)
+            } finally {
+                cursorDragInFlight.set(false)
+            }
+        }
+    }
+
+    private fun handleRelativeMouseDelta(
+        dx: Float,
+        dy: Float,
+        deferFlushToSyn: Boolean = false
+    ) {
         if (isViewAimTriggeredNow()) {
             viewAimEngine.accumulateDelta(dx, dy)
-            // Always invoke flushMouseLookIfReady() so either it flushes immediately or schedules the trailing timer.
-            flushMouseLookIfReady()
+            // Fuse REL_X + REL_Y of the same hardware packet before flushing at SYN_REPORT.
+            if (!deferFlushToSyn) {
+                flushMouseLookIfReady()
+            }
         } else {
             val snap = customCursorEngine.applyDelta(dx, dy)
-            customCursorListener?.invoke(snap)
-            if (dispatcher.slotAllocator.get(InputDispatcher.OWNER_CURSOR_CLICK) != null) {
-                commandScope.launch {
-                    if (!isGameInForeground) return@launch
-                    dispatcher.pointerMove(InputDispatcher.OWNER_CURSOR_CLICK, snap.xPx, snap.yPx)
-                }
+            if (deferFlushToSyn) {
+                pendingCursorFrameSync = true
+            } else {
+                pendingCursorFrameSync = false
+                customCursorListener?.invoke(snap)
+                dispatchCoalescedCursorClickMove(snap.xPx, snap.yPx)
             }
         }
     }
@@ -1109,7 +1237,7 @@ class GameInputBridge(
      */
     private fun isViewAimTriggeredNow(): Boolean {
         if (isEditOverlayActive) return false
-        if (fireViewActive) return true
+        if (fireViewActive || freeLookActive) return true
         if (!mouseModeMachine.isViewAimActive) return false
         val cfg = activeViewConfig() ?: return true
         val bindCode = cfg.inputBindingCode
@@ -1140,13 +1268,18 @@ class GameInputBridge(
             viewTrailingFlushJob?.cancel()
             viewAimEngine.clearPendingDeltas()
             val keepFiring = fireViewActive
+            val keepFreeLook = !keepFiring && freeLookActive
             viewAimEngine.resetAnchor()
             commandScope.launch {
                 if (keepFiring && isGameInForeground) {
                     val (fx, fy) = viewAimEngine.defaultAnchor()
                     dispatcher.switchViewToFireView(fx, fy)
+                } else if (keepFreeLook && isGameInForeground) {
+                    val (ex, ey) = viewAimEngine.defaultAnchor()
+                    dispatcher.switchToFreeLook(ex, ey)
                 } else {
                     dispatcher.releaseFireView()
+                    dispatcher.releaseFreeLook()
                     dispatcher.releaseViewPointer()
                 }
             }
@@ -1173,6 +1306,8 @@ class GameInputBridge(
             viewIdleJob?.cancel()
             viewAimEngine.clearPendingDeltas()
             commandScope.launch {
+                dispatcher.releaseFireView()
+                dispatcher.releaseFreeLook()
                 dispatcher.releaseViewPointer()
             }
             viewAimEngine.resetAnchor()
@@ -1268,6 +1403,183 @@ class GameInputBridge(
         viewAimEngine.endFireViewHandoff()
     }
 
+    private fun clearFreeLookStateLocked() {
+        freeLookSeq.incrementAndGet()
+        freeLookDesired = false
+        freeLookToggleLatched = false
+        freeLookActive = false
+        freeLookTriggerCode = 0
+        freeLookTriggerLabel = ""
+        freeLookOwnerNode = null
+        viewAimEngine.endFreeLookHandoff()
+        customCursorEngine.setFreeLookActive(false)
+    }
+
+    private fun findFreeLookNodeForKey(keyCode: Int, label: String): KeyNode? =
+        nodes.firstOrNull { node ->
+            if (!node.enabled || node.componentType != ComponentType.FREE_LOOK) return@firstOrNull false
+            val cfg = node.resolveControlConfig() as? FreeLookConfig
+            val targetCode = cfg?.hotkeyCode ?: node.hotkeyCode
+            val targetLabel = cfg?.hotkeyLabel ?: node.hotkeyLabel
+            (targetCode != 0 && targetCode == keyCode) ||
+                (targetLabel.isNotBlank() && targetLabel.equals(label, ignoreCase = true))
+        }
+
+    private fun findActiveFreeLookNode(): KeyNode? =
+        nodes.firstOrNull { it.enabled && it.componentType == ComponentType.FREE_LOOK }
+
+    private fun engageFreeLookOnAimAndSlot(node: KeyNode, resumeDeltaFlush: Boolean) {
+        val cfg = (node.resolveControlConfig() as? FreeLookConfig)
+            ?: FreeLookConfig(
+                hotkeyCode = if (node.hotkeyCode != 0) node.hotkeyCode else KeyEvent.KEYCODE_ALT_LEFT,
+                hotkeyLabel = node.hotkeyLabel.ifBlank { "L-Alt" },
+                xRatio = node.xRatio,
+                yRatio = node.yRatio
+            )
+        val effectiveUseViewSens = cfg.useViewSensitivity && (activeViewConfig() != null)
+        val (eyeX, eyeY) = viewAimEngine.beginFreeLookHandoff(
+            eyeXRatio = cfg.xRatio,
+            eyeYRatio = cfg.yRatio,
+            useViewSensitivity = effectiveUseViewSens,
+            sensitivityX = cfg.sensitivityX,
+            sensitivityY = cfg.sensitivityY,
+            invertX = cfg.invertX,
+            invertY = cfg.invertY,
+            cameraSpeed = cfg.cameraSpeed,
+            smoothAimCurve = cfg.smoothAimCurve,
+            keepLookingAtEdge = cfg.keepLookingAtEdge,
+            customDragBounds = cfg.customDragBounds,
+            boundsLeft = cfg.boundsLeft,
+            boundsTop = cfg.boundsTop,
+            boundsRight = cfg.boundsRight,
+            boundsBottom = cfg.boundsBottom
+        )
+        // Fire + View strictly preempts Free Look if currently firing; Free Look stays staged underneath.
+        if (fireViewActive) {
+            freeLookActive = false
+            return
+        }
+        viewIdleJob?.cancel()
+        viewTrailingFlushJob?.cancel()
+        viewMoveSeq.incrementAndGet()
+        freeLookActive = true
+        val snap = customCursorEngine.setFreeLookActive(true)
+        syncSystemCursorVisibility()
+        customCursorListener?.invoke(snap)
+        commandScope.launch {
+            if (!isGameInForeground || !freeLookActive || fireViewActive) return@launch
+            if (dispatcher.switchToFreeLook(eyeX, eyeY) { recordInjection() }) {
+                if (resumeDeltaFlush && viewAimEngine.hasPendingDelta()) {
+                    flushMouseLookIfReady()
+                }
+            }
+        }
+    }
+
+    private fun activateFreeLook(node: KeyNode, triggerCode: Int, triggerLabel: String) {
+        val cfg = (node.resolveControlConfig() as? FreeLookConfig)
+            ?: FreeLookConfig(
+                hotkeyCode = triggerCode,
+                hotkeyLabel = triggerLabel,
+                xRatio = node.xRatio,
+                yRatio = node.yRatio
+            )
+        if (cfg.mode == FreeLookMode.TOGGLE) {
+            val nextLatched = !freeLookToggleLatched
+            freeLookToggleLatched = nextLatched
+            if (!nextLatched) {
+                deactivateFreeLook(resumeView = isGameInForeground && mouseModeMachine.isViewAimActive)
+                return
+            }
+        } else {
+            freeLookToggleLatched = false
+        }
+
+        val seq = freeLookSeq.incrementAndGet()
+        freeLookDesired = true
+        freeLookTriggerCode = triggerCode
+        freeLookTriggerLabel = triggerLabel
+        freeLookOwnerNode = node
+        if (node.resetJoystick) {
+            dispatcher.resetJoystick()
+        }
+        recordEvent("FREE_LOOK DOWN ($triggerLabel)")
+
+        val delayMs = cfg.pressDelayMs.coerceIn(0, 500).toLong()
+        if (delayMs <= 0L) {
+            engageFreeLookOnAimAndSlot(node, resumeDeltaFlush = true)
+        } else {
+            scope.launch {
+                delay(delayMs)
+                if (freeLookSeq.get() != seq || !isGameInForeground || !freeLookDesired) return@launch
+                engageFreeLookOnAimAndSlot(node, resumeDeltaFlush = true)
+            }
+        }
+    }
+
+    private fun deactivateFreeLook(resumeView: Boolean) {
+        val seq = freeLookSeq.incrementAndGet()
+        val prevCfg = freeLookOwnerNode?.resolveControlConfig() as? FreeLookConfig
+        val prevLabel = freeLookTriggerLabel
+        val releaseDelay = if (resumeView && freeLookActive && !fireViewActive) {
+            (prevCfg?.releaseDelayMs ?: 0).coerceIn(0, 500).toLong()
+        } else {
+            0L
+        }
+
+        if (!freeLookActive && !freeLookDesired && releaseDelay <= 0L) {
+            freeLookToggleLatched = false
+            freeLookTriggerCode = 0
+            freeLookTriggerLabel = ""
+            freeLookOwnerNode = null
+            viewAimEngine.endFreeLookHandoff()
+            customCursorEngine.setFreeLookActive(false)
+            return
+        }
+
+        val finishRelease = {
+            freeLookDesired = false
+            freeLookToggleLatched = false
+            freeLookActive = false
+            freeLookTriggerCode = 0
+            freeLookTriggerLabel = ""
+            freeLookOwnerNode = null
+
+            viewAimEngine.endFreeLookHandoff()
+            val snap = customCursorEngine.setFreeLookActive(false)
+            syncSystemCursorVisibility()
+            customCursorListener?.invoke(snap)
+            recordEvent("FREE_LOOK UP ($prevLabel)")
+
+            if (!fireViewActive) {
+                viewIdleJob?.cancel()
+                viewMoveSeq.incrementAndGet()
+                if (!resumeView) {
+                    viewAimEngine.clearPendingDeltas()
+                    viewAimEngine.resetAnchor()
+                }
+                commandScope.launch {
+                    if (!freeLookActive && !fireViewActive) {
+                        dispatcher.releaseFreeLook()
+                        if (resumeView && isGameInForeground && isViewAimTriggeredNow() && viewAimEngine.hasPendingDelta()) {
+                            flushMouseLookIfReady()
+                        }
+                    }
+                }
+            }
+        }
+
+        if (releaseDelay <= 0L) {
+            finishRelease()
+        } else {
+            scope.launch {
+                delay(releaseDelay)
+                if (freeLookSeq.get() != seq) return@launch
+                finishRelease()
+            }
+        }
+    }
+
     private fun activateFireView(node: KeyNode, triggerCode: Int, triggerLabel: String) {
         val cfg = (node.resolveControlConfig() as? FireViewConfig)
             ?: FireViewConfig(
@@ -1293,6 +1605,13 @@ class GameInputBridge(
             viewIdleJob?.cancel()
             viewTrailingFlushJob?.cancel()
             viewMoveSeq.incrementAndGet()
+            // Preempt Free Look cleanly while preserving freeLookDesired underneath so it can resume on Fire release.
+            if (freeLookActive) {
+                freeLookActive = false
+                val snap = customCursorEngine.setFreeLookActive(false)
+                syncSystemCursorVisibility()
+                customCursorListener?.invoke(snap)
+            }
             fireViewActive = true
             val (fireX, fireY) = viewAimEngine.beginFireViewHandoff(
                 fireXRatio = cfg.xRatio,
@@ -1358,19 +1677,27 @@ class GameInputBridge(
             viewIdleJob?.cancel()
             viewMoveSeq.incrementAndGet()
 
-            // Restore the View anchor WITHOUT dropping accumulated mouse deltas or smoothing momentum.
+            // Restore underlying Free Look (if still desired) or View anchor WITHOUT dropping accumulated mouse deltas.
             viewAimEngine.endFireViewHandoff()
-            if (!resumeView) {
-                viewAimEngine.clearPendingDeltas()
-                viewAimEngine.resetAnchor()
-            }
             recordEvent("FIRE_VIEW UP ($prevLabel)")
 
-            commandScope.launch {
-                if (!fireViewActive) {
-                    dispatcher.releaseFireView()
-                    if (resumeView && isGameInForeground && isViewAimTriggeredNow() && viewAimEngine.hasPendingDelta()) {
-                        flushMouseLookIfReady()
+            val resumeFreeLookNode = if (isGameInForeground && freeLookDesired) {
+                freeLookOwnerNode ?: findActiveFreeLookNode()
+            } else null
+
+            if (resumeFreeLookNode != null) {
+                engageFreeLookOnAimAndSlot(resumeFreeLookNode, resumeDeltaFlush = true)
+            } else {
+                if (!resumeView) {
+                    viewAimEngine.clearPendingDeltas()
+                    viewAimEngine.resetAnchor()
+                }
+                commandScope.launch {
+                    if (!fireViewActive && !freeLookActive) {
+                        dispatcher.releaseFireView()
+                        if (resumeView && isGameInForeground && isViewAimTriggeredNow() && viewAimEngine.hasPendingDelta()) {
+                            flushMouseLookIfReady()
+                        }
                     }
                 }
             }
@@ -1430,9 +1757,11 @@ class GameInputBridge(
             return
         }
 
-        // Reset View Anchor hotkey (ignored while actively firing with Fire + View)
+        // Reset View Anchor hotkey (ignored while actively firing or using Free Look)
         val resetViewLabel = viewNode?.resetViewHotkey?.takeIf { it.isNotBlank() }
-        if (!fireViewActive && resetViewLabel != null && resetViewLabel.equals(pressedLabel, ignoreCase = true)) {
+        if (!fireViewActive && !freeLookActive &&
+            resetViewLabel != null && resetViewLabel.equals(pressedLabel, ignoreCase = true)
+        ) {
             viewIdleJob?.cancel()
             dispatcher.releaseViewPointer()
             viewAimEngine.resetAnchor()
@@ -1515,11 +1844,27 @@ class GameInputBridge(
             }
         }
 
+        // Free Look (Eye) button: holds touch at Eye button and steers camera with mouse movement
+        // without changing character facing or interrupting WASD / Fire + View.
+        val allowFreeLookTrigger = mouseModeMachine.mode == MouseControlMode.VIEW_LOCKED ||
+            (keyCode != KeyLabelMapper.CODE_MOUSE_LEFT && keyCode != KeyLabelMapper.CODE_MOUSE_RIGHT)
+        if (allowFreeLookTrigger) {
+            val freeLookNode = findFreeLookNodeForKey(keyCode, pressedLabel)
+            if (freeLookNode != null) {
+                activateFreeLook(freeLookNode, keyCode, pressedLabel)
+                updateDiagnostics {
+                    it.copy(activeSlots = dispatcher.activeSlotCount(), heldKeyCount = keyboardState.heldCount())
+                }
+                return
+            }
+        }
+
         nodes.forEachIndexed { idx, node ->
             if (!node.enabled) return@forEachIndexed
             if (node.componentType == ComponentType.JOYSTICK ||
                 node.componentType == ComponentType.FPS_VIEW ||
-                node.componentType == ComponentType.FIRE_VIEW
+                node.componentType == ComponentType.FIRE_VIEW ||
+                node.componentType == ComponentType.FREE_LOOK
             ) {
                 return@forEachIndexed
             }
@@ -1531,7 +1876,7 @@ class GameInputBridge(
             if (node.componentType == ComponentType.AIM_SCOPE) {
                 isScopeSwitched = true
             }
-            if (node.resetViewFinger) {
+            if (node.resetViewFinger && !fireViewActive && !freeLookActive) {
                 viewIdleJob?.cancel()
                 dispatcher.releaseViewPointer()
                 viewAimEngine.resetAnchor()
@@ -1577,7 +1922,7 @@ class GameInputBridge(
                         activeScopedOverrideY = null
                         runAfterDelay(cfg.releaseDelayMs.toLong()) {
                             dispatcher.pointerUp(ownerKey, xPx.toFloat(), yPx.toFloat())
-                            if (cfg.resetViewFingerOnExit) {
+                            if (cfg.resetViewFingerOnExit && !fireViewActive && !freeLookActive) {
                                 dispatcher.releaseViewPointer()
                                 viewAimEngine.resetAnchor()
                             }
@@ -1741,6 +2086,21 @@ class GameInputBridge(
             return
         }
 
+        val wasFreeLookTrigger = (freeLookDesired || freeLookActive || freeLookOwnerNode != null) && (
+            (freeLookTriggerCode != 0 && keyCode == freeLookTriggerCode) ||
+                (freeLookTriggerLabel.isNotBlank() && freeLookTriggerLabel.equals(upLabel, ignoreCase = true))
+            )
+        if (wasFreeLookTrigger) {
+            val flCfg = freeLookOwnerNode?.resolveControlConfig() as? FreeLookConfig
+            if (flCfg?.mode != FreeLookMode.TOGGLE) {
+                deactivateFreeLook(resumeView = isGameInForeground && mouseModeMachine.isViewAimActive)
+            }
+            updateDiagnostics {
+                it.copy(activeSlots = dispatcher.activeSlotCount(), heldKeyCount = keyboardState.heldCount())
+            }
+            return
+        }
+
         if (keyCode == KeyLabelMapper.CODE_MOUSE_LEFT) {
             val snap = customCursorEngine.snapshot()
             commandScope.launch {
@@ -1785,7 +2145,7 @@ class GameInputBridge(
                         activeScopedOverrideY = null
                         runAfterDelay(cfg.releaseDelayMs.toLong()) {
                             dispatcher.pointerUp(ownerKey, xPx.toFloat(), yPx.toFloat())
-                            if (cfg.resetViewFingerOnExit) {
+                            if (cfg.resetViewFingerOnExit && !fireViewActive && !freeLookActive) {
                                 dispatcher.releaseViewPointer()
                                 viewAimEngine.resetAnchor()
                             }
@@ -1853,25 +2213,47 @@ class GameInputBridge(
         }
     }
 
-    private fun flushMouseLookIfReady() {
+    private fun currentDesiredCameraOwner(): String = when {
+        fireViewActive -> InputDispatcher.OWNER_FIRE_VIEW
+        freeLookActive -> InputDispatcher.OWNER_FREE_LOOK
+        else -> InputDispatcher.OWNER_VIEW
+    }
+
+    private fun flushMouseLookIfReady(bypassThrottleIfUnchangedSince: Long = -1L) {
         val stepToSend: ViewStepResult
         val viewNode: KeyNode?
         val seq: Long
-        val useFireView: Boolean
+        val targetOwner: String
+        val nowNs: Long
         synchronized(lookFlushLock) {
             if (!isGameInForeground || !isViewAimTriggeredNow()) return
-            val now = clockMs()
-            val minIntervalMs = if (highPollingMode) 4L else 8L
-            val elapsed = now - lastLookFlushMs
-            if (elapsed < minIntervalMs || viewDispatchInFlight.get()) {
-                // Coalesce high-frequency mouse bursts into a single trailing flush so
-                // queued camera moves NEVER starve WASD or button presses on commandScope.
-                if (viewTrailingFlushJob?.isActive != true) {
-                    val waitMs = (minIntervalMs - elapsed).coerceIn(1L, 12L)
+            val minIntervalNs = (1_000_000_000L / mouseProcessingRateHz.coerceIn(
+                com.example.data.model.AppPreferences.MIN_PROCESSING_RATE_HZ,
+                com.example.data.model.AppPreferences.MAX_PROCESSING_RATE_HZ
+            )).coerceIn(1_000_000L, 16_000_000L)
+            val clockNowNs = currentClockNs()
+            val bypassedByTimer = bypassThrottleIfUnchangedSince >= 0L &&
+                lastLookFlushNs == bypassThrottleIfUnchangedSince
+            nowNs = if (bypassedByTimer) {
+                maxOf(clockNowNs, lastLookFlushNs + minIntervalNs)
+            } else {
+                clockNowNs
+            }
+            val elapsedNs = if (lastLookFlushNs == 0L || bypassedByTimer) {
+                minIntervalNs
+            } else {
+                (nowNs - lastLookFlushNs).coerceAtLeast(0L)
+            }
+            if (elapsedNs < minIntervalNs || viewDispatchInFlight.get()) {
+                // Coalesce high-frequency mouse bursts into a single trailing flush without allocating
+                // redundant timers while an IPC write is already draining pending deltas.
+                if (!viewDispatchInFlight.get() && viewTrailingFlushJob?.isActive != true) {
+                    val waitMs = (((minIntervalNs - elapsedNs) + 999_999L) / 1_000_000L).coerceIn(1L, 12L)
+                    val flushTokenAtSchedule = lastLookFlushNs
                     viewTrailingFlushJob = scope.launch {
                         delay(waitMs)
                         if (viewAimEngine.hasPendingDelta()) {
-                            flushMouseLookIfReady()
+                            flushMouseLookIfReady(bypassThrottleIfUnchangedSince = flushTokenAtSchedule)
                         }
                     }
                 }
@@ -1880,15 +2262,15 @@ class GameInputBridge(
             viewTrailingFlushJob?.cancel()
             viewTrailingFlushJob = null
 
-            useFireView = fireViewActive
+            targetOwner = currentDesiredCameraOwner()
             viewNode = activeViewNode()
             val step = viewAimEngine.consumeStep(
                 sensitivitySwitched = isScopeSwitched,
                 overrideSensX = if (isScopeSwitched) activeScopedOverrideX else null,
                 overrideSensY = if (isScopeSwitched) activeScopedOverrideY else null,
-                nowMs = now
+                nowMs = nowNs / 1_000_000L
             ) ?: return
-            lastLookFlushMs = now
+            lastLookFlushNs = nowNs
             seq = viewMoveSeq.incrementAndGet()
             viewDispatchInFlight.set(true)
             stepToSend = step
@@ -1902,27 +2284,15 @@ class GameInputBridge(
         commandScope.launch {
             try {
                 if (!isGameInForeground) return@launch
-                if (useFireView) {
-                    // Guard against stale queued fire-drag steps firing after release.
-                    if (!fireViewActive) return@launch
-                    dispatcher.updateFireViewDelta(
-                        anchorX = stepToSend.anchorX,
-                        anchorY = stepToSend.anchorY,
-                        endX = stepToSend.endX,
-                        endY = stepToSend.endY,
-                        needsReanchor = stepToSend.needsReanchor
-                    ) { recordInjection() }
-                } else {
-                    // Guard against stale queued view steps interrupting an active Fire + View hold.
-                    if (fireViewActive) return@launch
-                    dispatcher.updateViewDelta(
-                        anchorX = stepToSend.anchorX,
-                        anchorY = stepToSend.anchorY,
-                        endX = stepToSend.endX,
-                        endY = stepToSend.endY,
-                        needsReanchor = stepToSend.needsReanchor
-                    ) { recordInjection() }
-                }
+                if (currentDesiredCameraOwner() != targetOwner) return@launch
+                dispatcher.updateCameraOwnerDelta(
+                    ownerKey = targetOwner,
+                    anchorX = stepToSend.anchorX,
+                    anchorY = stepToSend.anchorY,
+                    endX = stepToSend.endX,
+                    endY = stepToSend.endY,
+                    needsReanchor = stepToSend.needsReanchor
+                ) { recordInjection(throttled = true) }
             } finally {
                 viewDispatchInFlight.set(false)
                 if (isGameInForeground && isViewAimTriggeredNow() && viewAimEngine.hasPendingDelta()) {
@@ -1931,22 +2301,45 @@ class GameInputBridge(
             }
         }
 
-        viewIdleJob?.cancel()
-        // Never idle-lift the firing finger while Fire + View trigger is held down.
-        if (!useFireView && viewNode?.onlyReleaseAtEdge != true) {
-            val releaseDelay = ((viewNode?.releaseDelayMs ?: 0) + 750).coerceIn(180, 1500).toLong()
-            viewIdleJob = scope.launch {
-                delay(releaseDelay)
-                commandScope.launch {
-                    // Only release Slot 1 if no newer mouse movement arrived while waiting;
-                    // NEVER touch Slot 0 (WASD) or an active Fire + View hold.
-                    if (viewMoveSeq.get() == seq && !fireViewActive) {
-                        dispatcher.releaseViewPointer()
-                        viewAimEngine.resetAnchor()
-                        viewPressDelaySatisfied = false
+        // Never idle-lift the finger while Fire + View or Free Look (Eye) is held down.
+        // Update deadline lock-free instead of cancelling/reallocating a Job 1000 times per second!
+        if (targetOwner == InputDispatcher.OWNER_VIEW && viewNode?.onlyReleaseAtEdge != true) {
+            val releaseDelayMs = ((viewNode?.releaseDelayMs ?: 0) + 750).coerceIn(180, 1500).toLong()
+            lastViewIdleSeq = seq
+            viewIdleDeadlineNs = nowNs + releaseDelayMs * 1_000_000L
+            if (viewIdleJob?.isActive != true) {
+                viewIdleJob = scope.launch {
+                    var waitMs = releaseDelayMs
+                    while (isActive && waitMs > 0L) {
+                        val targetDeadline = viewIdleDeadlineNs
+                        val seenSeq = lastViewIdleSeq
+                        delay(waitMs.coerceAtLeast(1L))
+                        if (!usesWallClock) {
+                            if (lastViewIdleSeq == seenSeq && viewIdleDeadlineNs == targetDeadline) {
+                                break
+                            }
+                            val deltaMs = (viewIdleDeadlineNs - targetDeadline) / 1_000_000L
+                            waitMs = if (deltaMs > 0L) deltaMs.coerceAtMost(releaseDelayMs) else releaseDelayMs
+                        } else {
+                            val remainingMs = (viewIdleDeadlineNs - currentClockNs()) / 1_000_000L
+                            waitMs = if (remainingMs > 0L) remainingMs else 0L
+                        }
+                    }
+                    commandScope.launch {
+                        if (viewMoveSeq.get() == lastViewIdleSeq &&
+                            !fireViewActive &&
+                            !freeLookActive
+                        ) {
+                            dispatcher.releaseViewPointer()
+                            viewAimEngine.resetAnchor()
+                            viewPressDelaySatisfied = false
+                        }
                     }
                 }
             }
+        } else {
+            viewIdleJob?.cancel()
+            viewIdleJob = null
         }
     }
 
@@ -1961,12 +2354,18 @@ class GameInputBridge(
         }
     }
 
-    private fun recordInjection() {
+    private fun recordInjection(throttled: Boolean = false) {
+        pendingTelemetryInjections.incrementAndGet()
+        if (throttled) {
+            val nowNs = currentClockNs()
+            if (nowNs - lastDiagnosticsEmitNs < 66_000_000L) {
+                return
+            }
+        }
         updateDiagnostics { cur ->
             cur.copy(
                 backendName = dispatcher.activeBackendLabel,
-                activeSlots = dispatcher.activeSlotCount(),
-                injectionsSent = cur.injectionsSent + 1
+                activeSlots = dispatcher.activeSlotCount()
             )
         }
     }
@@ -1983,7 +2382,17 @@ class GameInputBridge(
     }
 
     private inline fun updateDiagnostics(transform: (InputBridgeDiagnostics) -> InputBridgeDiagnostics) {
-        _diagnostics.value = transform(_diagnostics.value)
+        lastDiagnosticsEmitNs = currentClockNs()
+        val extraEvents = pendingTelemetryEvents.getAndSet(0)
+        val extraInjections = pendingTelemetryInjections.getAndSet(0)
+        _diagnostics.value = transform(
+            _diagnostics.value.copy(
+                eventsCaptured = _diagnostics.value.eventsCaptured + extraEvents,
+                injectionsSent = _diagnostics.value.injectionsSent + extraInjections,
+                processingRateHz = mouseProcessingRateHz,
+                observedMouseHz = measuredMouseHz
+            )
+        )
     }
 
     companion object {
@@ -1991,6 +2400,7 @@ class GameInputBridge(
         private const val COOLDOWN_06_MS = 600L
         private const val MAX_GRAB_RETRIES = 3
         private val EVDEV_PATH_REGEX = Regex("^/dev/input/event\\d+$")
+        private val DEFAULT_CLOCK_MS: () -> Long = { System.currentTimeMillis() }
 
         fun isValidEvdevPath(path: String?): Boolean =
             path != null && EVDEV_PATH_REGEX.matches(path)

@@ -47,6 +47,12 @@ object TouchInjectorServer {
     private val active = BooleanArray(MAX_SLOTS)
     private val coordX = FloatArray(MAX_SLOTS)
     private val coordY = FloatArray(MAX_SLOTS)
+    private val propsByCount = Array(MAX_SLOTS + 1) { n ->
+        Array(n) { MotionEvent.PointerProperties() }
+    }
+    private val coordsByCount = Array(MAX_SLOTS + 1) { n ->
+        Array(n) { MotionEvent.PointerCoords() }
+    }
     private var gestureDownTime: Long = 0L
     private var lastEventTime: Long = 0L
 
@@ -94,63 +100,139 @@ object TouchInjectorServer {
         println("READY")
         System.out.flush()
 
-        val reader = BufferedReader(InputStreamReader(System.`in`))
+        val reader = BufferedReader(InputStreamReader(System.`in`), 8192)
         while (true) {
             val line = reader.readLine() ?: break
-            val trimmed = line.trim()
-            if (trimmed.isEmpty()) continue
-            val parts = trimmed.split(' ')
-            when (parts[0]) {
-                "D" -> if (parts.size >= 4) {
-                    val slot = parts[1].toIntOrNull() ?: continue
-                    val x = parts[2].toFloatOrNull() ?: continue
-                    val y = parts[3].toFloatOrNull() ?: continue
-                    if (slot in 0 until MAX_SLOTS && x.isFinite() && y.isFinite()) {
-                        handleDown(slot, x, y)
+            val len = line.length
+            var idx = skipSpaces(line, 0, len)
+            if (idx >= len) continue
+
+            val opStart = idx
+            val opEnd = findTokenEnd(line, opStart, len)
+            val opLen = opEnd - opStart
+            if (opLen == 1) {
+                when (line[opStart]) {
+                    'D', 'M', 'U' -> {
+                        val op = line[opStart]
+                        val s1 = skipSpaces(line, opEnd, len)
+                        val e1 = findTokenEnd(line, s1, len)
+                        val slot = parseFastInt(line, s1, e1)
+                        if (slot !in 0 until MAX_SLOTS) continue
+
+                        val s2 = skipSpaces(line, e1, len)
+                        val e2 = findTokenEnd(line, s2, len)
+                        val x = parseFastFloat(line, s2, e2)
+
+                        val s3 = skipSpaces(line, e2, len)
+                        val e3 = findTokenEnd(line, s3, len)
+                        val y = parseFastFloat(line, s3, e3)
+
+                        if (x.isFinite() && y.isFinite()) {
+                            when (op) {
+                                'D' -> handleDown(slot, x, y)
+                                'M' -> handleMove(slot, x, y)
+                                else -> handleUp(slot, x, y)
+                            }
+                        }
                     }
-                }
-                "M" -> if (parts.size >= 4) {
-                    val slot = parts[1].toIntOrNull() ?: continue
-                    val x = parts[2].toFloatOrNull() ?: continue
-                    val y = parts[3].toFloatOrNull() ?: continue
-                    if (slot in 0 until MAX_SLOTS && x.isFinite() && y.isFinite()) {
-                        handleMove(slot, x, y)
+                    'R' -> releaseAll()
+                    'P' -> {
+                        println("PONG ${activeCount()}")
+                        System.out.flush()
                     }
-                }
-                "U" -> if (parts.size >= 4) {
-                    val slot = parts[1].toIntOrNull() ?: continue
-                    val x = parts[2].toFloatOrNull() ?: continue
-                    val y = parts[3].toFloatOrNull() ?: continue
-                    if (slot in 0 until MAX_SLOTS && x.isFinite() && y.isFinite()) {
-                        handleUp(slot, x, y)
+                    'C' -> {
+                        println("CAP:MULTITOUCH_10")
+                        System.out.flush()
                     }
-                }
-                "R" -> releaseAll()
-                "PI" -> {
-                    val mode = parts.getOrNull(1) ?: "1"
-                    if (mode == "0") {
-                        attemptHideSystemCursor()
-                    } else {
+                    'Q' -> {
                         attemptRestoreSystemCursor()
+                        releaseAll()
+                        break
                     }
                 }
-                "P" -> {
-                    println("PONG ${activeCount()}")
-                    System.out.flush()
-                }
-                "C" -> {
-                    println("CAP:MULTITOUCH_10")
-                    System.out.flush()
-                }
-                "Q" -> {
+            } else if (opLen == 2 && line[opStart] == 'P' && line[opStart + 1] == 'I') {
+                val s1 = skipSpaces(line, opEnd, len)
+                val e1 = findTokenEnd(line, s1, len)
+                val isHide = (e1 - s1 == 1 && line[s1] == '0')
+                if (isHide) {
+                    attemptHideSystemCursor()
+                } else {
                     attemptRestoreSystemCursor()
-                    releaseAll()
-                    break
                 }
             }
         }
         attemptRestoreSystemCursor()
         releaseAll()
+    }
+
+    private fun skipSpaces(s: String, start: Int, len: Int): Int {
+        var i = start
+        while (i < len && s[i] <= ' ') i++
+        return i
+    }
+
+    private fun findTokenEnd(s: String, start: Int, len: Int): Int {
+        var i = start
+        while (i < len && s[i] > ' ') i++
+        return i
+    }
+
+    private fun parseFastInt(s: String, start: Int, end: Int): Int {
+        if (start >= end) return -1
+        var i = start
+        var neg = false
+        if (s[i] == '-') {
+            neg = true
+            i++
+        }
+        if (i >= end) return -1
+        var acc = 0
+        while (i < end) {
+            val d = s[i] - '0'
+            if (d !in 0..9) return -1
+            acc = acc * 10 + d
+            i++
+        }
+        return if (neg) -acc else acc
+    }
+
+    private fun parseFastFloat(s: String, start: Int, end: Int): Float {
+        if (start >= end) return Float.NaN
+        var i = start
+        var neg = false
+        if (s[i] == '-') {
+            neg = true
+            i++
+        }
+        if (i >= end) return Float.NaN
+        var whole = 0L
+        var frac = 0L
+        var fracDiv = 1f
+        var seenDot = false
+        var digits = 0
+        while (i < end) {
+            val c = s[i]
+            if (c == '.') {
+                if (seenDot) return s.substring(start, end).toFloatOrNull() ?: Float.NaN
+                seenDot = true
+            } else if (c in '0'..'9') {
+                digits++
+                if (digits > 12) return s.substring(start, end).toFloatOrNull() ?: Float.NaN
+                val d = c - '0'
+                if (seenDot) {
+                    frac = frac * 10L + d
+                    fracDiv *= 10f
+                } else {
+                    whole = whole * 10L + d
+                }
+            } else {
+                return s.substring(start, end).toFloatOrNull() ?: Float.NaN
+            }
+            i++
+        }
+        if (digits == 0) return Float.NaN
+        val mag = whole.toFloat() + (if (seenDot) frac.toFloat() / fracDiv else 0f)
+        return if (neg) -mag else mag
     }
 
     private fun getOrCreateInvisibleIcon(): PointerIcon? {
@@ -579,8 +661,8 @@ object TouchInjectorServer {
         val count = activeCount()
         if (count <= 0) return
 
-        val props = Array(count) { MotionEvent.PointerProperties() }
-        val coords = Array(count) { MotionEvent.PointerCoords() }
+        val props = propsByCount[count]
+        val coords = coordsByCount[count]
         var pIdx = 0
         for (slot in 0 until MAX_SLOTS) {
             if (!active[slot]) continue

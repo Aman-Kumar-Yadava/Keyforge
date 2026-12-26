@@ -315,14 +315,10 @@ private fun KeyForgeRoot(vm: MainViewModel) {
                             onToggleTestMode = vm::toggleEditorTestMode,
                             onKeyTestTriggered = vm::onEditorKeyTestTriggered,
                             onSave = { vm.saveEditorChanges() },
-                            onShare = {
-                                vm.exportEditorProfileJson { title, json ->
-                                    vm.shareJsonIntent(context, title, json)
-                                }
-                            },
-                            onImportJson = { json ->
-                                vm.importProfileJson(json, editorState.gamePackageName)
-                            },
+                            onExportJson = { onReady -> vm.exportEditorProfileJson(onReady) },
+                            onShareJsonFile = { title, json -> vm.shareJsonIntent(context, title, json) },
+                            onImportJson = { json, onResult -> vm.importJsonIntoEditor(json, onResult) },
+                            onShowMessage = vm::showMessage,
                             onExit = { navController.popBackStack() },
                             diagnostics = diagnostics
                         )
@@ -338,14 +334,18 @@ private fun KeyForgeRoot(vm: MainViewModel) {
                                     navController.navigate(Routes.EDITOR)
                                 }
                             },
-                            onShareProfile = { profile ->
-                                vm.exportProfileJsonById(profile) { title, json ->
-                                    vm.shareJsonIntent(context, title, json)
-                                }
+                            onExportProfile = { profile, onReady ->
+                                vm.exportProfileJsonById(profile, onReady)
+                            },
+                            onShareJsonFile = { title, json ->
+                                vm.shareJsonIntent(context, title, json)
                             },
                             onDeleteProfile = vm::deleteProfile,
                             onApplyTemplate = vm::applyTemplateToGame,
-                            onImportJson = { json, pkg -> vm.importProfileJson(json, pkg) }
+                            onImportJson = { json, pkg, onResult ->
+                                vm.importProfileJson(json, pkg, onResult)
+                            },
+                            onShowMessage = vm::showMessage
                         )
                     }
 
@@ -364,6 +364,7 @@ private fun KeyForgeRoot(vm: MainViewModel) {
                             onSetHaptics = vm::setHaptics,
                             onSetShowRipples = vm::setShowRipples,
                             onSetHighPolling = vm::setHighPolling,
+                            onSetMouseProcessingRateHz = vm::setMouseProcessingRateHz,
                             onSetHidePointerInViewMode = vm::setHideMousePointerInViewMode,
                             onSetMouseModeToggleHotkey = vm::setMouseModeToggleHotkey,
                             onSetEnableEvdevCapture = vm::setEnableEvdevCapture,

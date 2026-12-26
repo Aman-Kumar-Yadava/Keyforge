@@ -1268,5 +1268,401 @@ class GameInputBridgeConcurrencyTest {
         )
         assertEquals(3, bridge.remainingMouseGrabRetries())
     }
-}
 
+    @Test
+    fun freeLookHoldsEyeTouchDragsWithoutDroppingAndArbitratesSeamlesslyWithViewAndFireView() = runTest {
+        val testDispatcher = StandardTestDispatcher(testScheduler)
+        val testScope = TestScope(testDispatcher)
+        var nowMs = 100L
+        val sink = BridgeFakeSink()
+        val (bridge, dispatcher) = createBridge(sink, testScope) { nowMs }
+
+        val wasd = KeyNode(id = 1L, componentType = ComponentType.JOYSTICK, label = "WASD", xRatio = 0.16f, yRatio = 0.72f)
+        val view = KeyNode(id = 2L, componentType = ComponentType.FPS_VIEW, label = "VIEW", xRatio = 0.72f, yRatio = 0.46f)
+            .withControlConfig(FpsViewConfig(sensitivityX = 100, sensitivityY = 100, smoothAimCurve = false))
+        val fireView = KeyNode(
+            id = 3L,
+            componentType = ComponentType.FIRE_VIEW,
+            label = "Fire+View",
+            hotkeyCode = KeyLabelMapper.CODE_MOUSE_LEFT,
+            hotkeyLabel = "Mouse-L",
+            xRatio = 0.16f,
+            yRatio = 0.44f
+        ).withControlConfig(
+            com.example.data.model.FireViewConfig(
+                hotkeyCode = KeyLabelMapper.CODE_MOUSE_LEFT,
+                hotkeyLabel = "Mouse-L",
+                xRatio = 0.16f,
+                yRatio = 0.44f,
+                keepFiringAtEdge = true
+            )
+        )
+        val eye = KeyNode(
+            id = 4L,
+            componentType = ComponentType.FREE_LOOK,
+            label = "Eye",
+            hotkeyCode = KeyEvent.KEYCODE_ALT_LEFT,
+            hotkeyLabel = "L-Alt",
+            xRatio = 0.78f,
+            yRatio = 0.28f
+        ).withControlConfig(
+            com.example.data.model.FreeLookConfig(
+                hotkeyCode = KeyEvent.KEYCODE_ALT_LEFT,
+                hotkeyLabel = "L-Alt",
+                xRatio = 0.78f,
+                yRatio = 0.28f,
+                mode = com.example.data.model.FreeLookMode.HOLD,
+                keepLookingAtEdge = true,
+                smoothAimCurve = false
+            )
+        )
+
+        bridge.updateMapping(listOf(wasd, view, fireView, eye), 2400, 1080, KeyLabelMapper.CODE_MOUSE_MIDDLE)
+        bridge.setGameInForeground(true)
+        bridge.setMouseMode(MouseControlMode.VIEW_LOCKED)
+
+        // 1) Hold W on WASD (Slot 0) and steer normal FPS View (Slot 1).
+        bridge.processEvdevLine("/dev/input/event1: EV_KEY KEY_W DOWN")
+        nowMs = 120L
+        bridge.processEvdevLine("/dev/input/event2: EV_REL REL_X 00000020")
+        bridge.processEvdevLine("/dev/input/event2: EV_SYN SYN_REPORT 00000000")
+        testDispatcher.scheduler.runCurrent()
+        assertNotNull(dispatcher.slotAllocator.get(InputDispatcher.OWNER_JOYSTICK))
+        assertNotNull(dispatcher.slotAllocator.get(InputDispatcher.OWNER_VIEW))
+
+        // 2) Press Free Look (L-Alt): MUST immediately lift OWNER_VIEW and press DOWN at Eye coordinates BEFORE any mouse move!
+        sink.commands.clear()
+        bridge.processEvdevLine("/dev/input/event1: EV_KEY KEY_LEFTALT DOWN")
+        testDispatcher.scheduler.runCurrent()
+        assertNull(dispatcher.slotAllocator.get(InputDispatcher.OWNER_VIEW))
+        val freeSlot = dispatcher.slotAllocator.get(InputDispatcher.OWNER_FREE_LOOK)
+        assertNotNull("Free Look must hold Slot 1 immediately on key down", freeSlot)
+        assertNotNull("WASD on Slot 0 must remain active during Free Look", dispatcher.slotAllocator.get(InputDispatcher.OWNER_JOYSTICK))
+
+        val eyeDown = sink.commands.last { it.startsWith("D ${PointerSlotAllocator.SLOT_VIEW} ") }
+        val eyeDownX = eyeDown.split(' ')[2].toFloat()
+        val eyeDownY = eyeDown.split(' ')[3].toFloat()
+        assertEquals(0.78f * 2400f, eyeDownX, 2f)
+        assertEquals(0.28f * 1080f, eyeDownY, 2f)
+        val viewUpIdx = sink.commands.indexOfFirst { it.startsWith("U ${PointerSlotAllocator.SLOT_VIEW} ") }
+        val eyeDownIdx = sink.commands.indexOfLast { it.startsWith("D ${PointerSlotAllocator.SLOT_VIEW} ") }
+        assertTrue("Previous camera owner must lift before Eye presses down", viewUpIdx in 0 until eyeDownIdx)
+
+        // 3) Drag mouse while holding L-Alt -> emits M events on Slot 1 without leaving Eye!
+        sink.commands.clear()
+        nowMs = 140L
+        bridge.processEvdevLine("/dev/input/event2: EV_REL REL_X 00000028")
+        bridge.processEvdevLine("/dev/input/event2: EV_SYN SYN_REPORT 00000000")
+        testDispatcher.scheduler.runCurrent()
+        assertTrue("Mouse move during Free Look must emit Slot 1 M drags", sink.commands.any { it.startsWith("M ${PointerSlotAllocator.SLOT_VIEW} ") })
+        assertFalse("Free Look drag must NOT emit U on Slot 1", sink.commands.any { it.startsWith("U ${PointerSlotAllocator.SLOT_VIEW} ") })
+
+        // Stationary pause >1200ms while holding Free Look MUST keep Eye held down.
+        nowMs = 1600L
+        testDispatcher.scheduler.advanceTimeBy(1200L)
+        testDispatcher.scheduler.runCurrent()
+        assertNotNull("Free Look must never idle-lift while L-Alt is still held", dispatcher.slotAllocator.get(InputDispatcher.OWNER_FREE_LOOK))
+
+        // Extreme horizontal flick while Free Look is active with keepLookingAtEdge=true must keep holding Slot 1!
+        sink.commands.clear()
+        nowMs = 1620L
+        bridge.processEvdevLine("/dev/input/event2: EV_REL REL_X 000007d0")
+        bridge.processEvdevLine("/dev/input/event2: EV_SYN SYN_REPORT 00000000")
+        testDispatcher.scheduler.runCurrent()
+        assertFalse("Edge clamp with keepLookingAtEdge=true must NOT lift Free Look", sink.commands.any { it.startsWith("U ${PointerSlotAllocator.SLOT_VIEW} ") })
+        assertNotNull(dispatcher.slotAllocator.get(InputDispatcher.OWNER_FREE_LOOK))
+
+        // 4) Press Fire+View (Mouse-L) WHILE still holding Free Look (L-Alt) -> Fire+View preempts Slot 1!
+        sink.commands.clear()
+        bridge.processEvdevLine("/dev/input/event2: EV_KEY BTN_LEFT DOWN")
+        testDispatcher.scheduler.runCurrent()
+        assertNull(dispatcher.slotAllocator.get(InputDispatcher.OWNER_FREE_LOOK))
+        assertNotNull("Fire+View must strictly preempt Free Look on Slot 1", dispatcher.slotAllocator.get(InputDispatcher.OWNER_FIRE_VIEW))
+        val fireDown = sink.commands.last { it.startsWith("D ${PointerSlotAllocator.SLOT_VIEW} ") }
+        assertEquals(0.16f * 2400f, fireDown.split(' ')[2].toFloat(), 2f)
+
+        // Release Fire+View while L-Alt is STILL held -> MUST seamlessly hand Slot 1 back to Free Look!
+        sink.commands.clear()
+        bridge.processEvdevLine("/dev/input/event2: EV_KEY BTN_LEFT UP")
+        testDispatcher.scheduler.runCurrent()
+        assertNull(dispatcher.slotAllocator.get(InputDispatcher.OWNER_FIRE_VIEW))
+        assertNotNull("Releasing Fire while L-Alt is still held must immediately resume Free Look", dispatcher.slotAllocator.get(InputDispatcher.OWNER_FREE_LOOK))
+
+        // 5) Release Free Look (L-Alt) -> lifts Eye cleanly; next mouse move resumes right-side FPS View.
+        sink.commands.clear()
+        bridge.processEvdevLine("/dev/input/event1: EV_KEY KEY_LEFTALT UP")
+        testDispatcher.scheduler.runCurrent()
+        assertNull(dispatcher.slotAllocator.get(InputDispatcher.OWNER_FREE_LOOK))
+        assertTrue(sink.commands.any { it.startsWith("U ${PointerSlotAllocator.SLOT_VIEW} ") })
+
+        nowMs = 1700L
+        bridge.processEvdevLine("/dev/input/event2: EV_REL REL_X 00000018")
+        bridge.processEvdevLine("/dev/input/event2: EV_SYN SYN_REPORT 00000000")
+        testDispatcher.scheduler.runCurrent()
+        assertNotNull("After releasing Free Look in VIEW_LOCKED, mouse resumes normal FPS View", dispatcher.slotAllocator.get(InputDispatcher.OWNER_VIEW))
+        assertNotNull("WASD on Slot 0 must remain untouched throughout entire sequence", dispatcher.slotAllocator.get(InputDispatcher.OWNER_JOYSTICK))
+
+        // 6) Reverse arbitration: hold Fire+View first, then press & hold Free Look (does NOT interrupt Fire!), then release Fire -> Free Look takes over!
+        bridge.processEvdevLine("/dev/input/event2: EV_KEY BTN_LEFT DOWN")
+        testDispatcher.scheduler.runCurrent()
+        assertNotNull(dispatcher.slotAllocator.get(InputDispatcher.OWNER_FIRE_VIEW))
+
+        bridge.processEvdevLine("/dev/input/event1: EV_KEY KEY_LEFTALT DOWN")
+        testDispatcher.scheduler.runCurrent()
+        assertNotNull("Pressing Free Look while firing must NOT interrupt active Fire+View", dispatcher.slotAllocator.get(InputDispatcher.OWNER_FIRE_VIEW))
+        assertNull(dispatcher.slotAllocator.get(InputDispatcher.OWNER_FREE_LOOK))
+
+        bridge.processEvdevLine("/dev/input/event2: EV_KEY BTN_LEFT UP")
+        testDispatcher.scheduler.runCurrent()
+        assertNull(dispatcher.slotAllocator.get(InputDispatcher.OWNER_FIRE_VIEW))
+        assertNotNull("Releasing Fire while Free Look is still held must engage staged Free Look", dispatcher.slotAllocator.get(InputDispatcher.OWNER_FREE_LOOK))
+
+        bridge.processEvdevLine("/dev/input/event1: EV_KEY KEY_LEFTALT UP")
+        bridge.processEvdevLine("/dev/input/event1: EV_KEY KEY_W UP")
+        testDispatcher.scheduler.runCurrent()
+    }
+
+    @Test
+    fun freeLookToggleModeSuppressesCursorAndSurvivesMouseSynDroppedBeforeCleanExit() = runTest {
+        val testDispatcher = StandardTestDispatcher(testScheduler)
+        val testScope = TestScope(testDispatcher)
+        var nowMs = 100L
+        val sink = BridgeFakeSink()
+        val (bridge, dispatcher) = createBridge(sink, testScope) { nowMs }
+
+        val wasd = KeyNode(id = 1L, componentType = ComponentType.JOYSTICK, label = "WASD", xRatio = 0.16f, yRatio = 0.72f)
+        val toggleEye = KeyNode(
+            id = 5L,
+            componentType = ComponentType.FREE_LOOK,
+            label = "Eye",
+            hotkeyCode = KeyEvent.KEYCODE_ALT_LEFT,
+            hotkeyLabel = "L-Alt",
+            xRatio = 0.80f,
+            yRatio = 0.25f
+        ).withControlConfig(
+            com.example.data.model.FreeLookConfig(
+                hotkeyCode = KeyEvent.KEYCODE_ALT_LEFT,
+                hotkeyLabel = "L-Alt",
+                xRatio = 0.80f,
+                yRatio = 0.25f,
+                mode = com.example.data.model.FreeLookMode.TOGGLE,
+                smoothAimCurve = false
+            )
+        )
+
+        bridge.updateMapping(listOf(wasd, toggleEye), 2400, 1080, KeyLabelMapper.CODE_MOUSE_MIDDLE)
+        bridge.setGameInForeground(true)
+        // Start in CURSOR_VISIBLE so custom cursor is initially visible!
+        bridge.setMouseMode(MouseControlMode.CURSOR_VISIBLE)
+        assertTrue(bridge.customCursorEngine.snapshot().shouldShowCustomCursor)
+
+        // Hold W while toggling Free Look ON
+        bridge.processEvdevLine("/dev/input/event1: EV_KEY KEY_W DOWN")
+        bridge.processEvdevLine("/dev/input/event1: EV_KEY KEY_LEFTALT DOWN")
+        testDispatcher.scheduler.runCurrent()
+        assertNotNull(dispatcher.slotAllocator.get(InputDispatcher.OWNER_FREE_LOOK))
+        assertFalse("Custom cursor must hide while Free Look is active", bridge.customCursorEngine.snapshot().shouldShowCustomCursor)
+
+        // Releasing L-Alt in TOGGLE mode MUST keep Free Look active and keep custom cursor hidden!
+        bridge.processEvdevLine("/dev/input/event1: EV_KEY KEY_LEFTALT UP")
+        testDispatcher.scheduler.runCurrent()
+        assertNotNull("TOGGLE mode must keep Free Look latched after Key Up", dispatcher.slotAllocator.get(InputDispatcher.OWNER_FREE_LOOK))
+
+        // Mouse motion in CURSOR_VISIBLE still steers Free Look while toggled ON!
+        nowMs = 150L
+        bridge.processEvdevLine("/dev/input/event2: EV_REL REL_X 0000001c")
+        bridge.processEvdevLine("/dev/input/event2: EV_SYN SYN_REPORT 00000000")
+        testDispatcher.scheduler.runCurrent()
+        assertTrue(sink.commands.any { it.startsWith("M ${PointerSlotAllocator.SLOT_VIEW} ") })
+
+        // SYN_DROPPED on mouse device must re-anchor OWNER_FREE_LOOK without dropping WASD (Slot 0)
+        bridge.processEvdevLine("/dev/input/event2: EV_SYN SYN_DROPPED 00000000")
+        testDispatcher.scheduler.runCurrent()
+        assertNotNull("WASD on Slot 0 must remain held across mouse SYN_DROPPED", dispatcher.slotAllocator.get(InputDispatcher.OWNER_JOYSTICK))
+        assertNotNull("Toggled Free Look must re-anchor cleanly on mouse SYN_DROPPED", dispatcher.slotAllocator.get(InputDispatcher.OWNER_FREE_LOOK))
+
+        // Second press toggles Free Look OFF and restores custom cursor!
+        bridge.processEvdevLine("/dev/input/event1: EV_KEY KEY_LEFTALT DOWN")
+        bridge.processEvdevLine("/dev/input/event1: EV_KEY KEY_LEFTALT UP")
+        testDispatcher.scheduler.runCurrent()
+        assertNull("Second toggle press must release Free Look", dispatcher.slotAllocator.get(InputDispatcher.OWNER_FREE_LOOK))
+        assertTrue("Custom cursor must restore cleanly after exiting Free Look", bridge.customCursorEngine.snapshot().shouldShowCustomCursor)
+
+        // Foreground loss cleanly releases any active Free Look latch too
+        bridge.processEvdevLine("/dev/input/event1: EV_KEY KEY_LEFTALT DOWN")
+        testDispatcher.scheduler.runCurrent()
+        assertNotNull(dispatcher.slotAllocator.get(InputDispatcher.OWNER_FREE_LOOK))
+        bridge.setGameInForeground(false)
+        testDispatcher.scheduler.runCurrent()
+        assertNull(dispatcher.slotAllocator.get(InputDispatcher.OWNER_FREE_LOOK))
+    }
+
+    @Test
+    fun processingRate1000HzDelivers1MsUpdatesWhile125HzCoalescesWithoutLosingDelta() = runTest {
+        val testDispatcher = StandardTestDispatcher(testScheduler)
+        val testScope = TestScope(testDispatcher)
+        var nowMs = 100L
+        val sink = BridgeFakeSink()
+        val (bridge, _) = createBridge(sink, testScope) { nowMs }
+
+        val viewNode = KeyNode(
+            id = 2L,
+            componentType = ComponentType.FPS_VIEW,
+            label = "VIEW",
+            xRatio = 0.72f,
+            yRatio = 0.50f
+        ).withControlConfig(
+            FpsViewConfig(
+                sensitivityX = 100,
+                sensitivityY = 100,
+                smoothAimCurve = false,
+                counterAcceleration = 0f
+            )
+        )
+        bridge.updateMapping(
+            newNodes = listOf(viewNode),
+            width = 2400,
+            height = 1080,
+            toggleKeyCode = KeyLabelMapper.CODE_MOUSE_MIDDLE,
+            processingRateHz = 1000
+        )
+        assertEquals(1000, bridge.diagnostics.value.processingRateHz)
+        bridge.setGameInForeground(true)
+        bridge.setMouseMode(MouseControlMode.VIEW_LOCKED)
+
+        // Establish SYN-delimited mouse stream and send 12 packets spaced 1 ms apart (1000 Hz hardware)
+        sink.commands.clear()
+        for (i in 0 until 12) {
+            nowMs = 110L + i
+            bridge.processEvdevLine("/dev/input/event2: EV_REL REL_X 00000006")
+            bridge.processEvdevLine("/dev/input/event2: EV_SYN SYN_REPORT 00000000")
+            testDispatcher.scheduler.runCurrent()
+        }
+
+        val movesAt1000Hz = sink.commands.count { it.startsWith("M ${PointerSlotAllocator.SLOT_VIEW} ") }
+        assertTrue(
+            "At 1000 Hz processing rate, 1 ms packets must flush immediately (got $movesAt1000Hz)",
+            movesAt1000Hz >= 10
+        )
+        val finalXAt1000 = sink.commands.last { it.startsWith("M ${PointerSlotAllocator.SLOT_VIEW} ") }
+            .split(' ')[2].toFloat()
+
+        // Switch live to 125 Hz (~8 ms interval) and replay identical 12x 1 ms packets
+        bridge.setProcessingRateHz(125)
+        assertEquals(125, bridge.diagnostics.value.processingRateHz)
+        // Reset pointer cleanly
+        bridge.processEvdevLine("/dev/input/event2: EV_SYN SYN_DROPPED 00000000")
+        testDispatcher.scheduler.runCurrent()
+        sink.commands.clear()
+
+        for (i in 0 until 12) {
+            nowMs = 200L + i
+            bridge.processEvdevLine("/dev/input/event2: EV_REL REL_X 00000006")
+            bridge.processEvdevLine("/dev/input/event2: EV_SYN SYN_REPORT 00000000")
+            testDispatcher.scheduler.runCurrent()
+        }
+        testDispatcher.scheduler.advanceTimeBy(20L)
+        testDispatcher.scheduler.runCurrent()
+
+        val movesAt125Hz = sink.commands.count { it.startsWith("M ${PointerSlotAllocator.SLOT_VIEW} ") }
+        assertTrue(
+            "At 125 Hz, 1 ms packets must coalesce cleanly without saturating injector (got $movesAt125Hz)",
+            movesAt125Hz in 2..4
+        )
+        val finalXAt125 = sink.commands.last { it.startsWith("M ${PointerSlotAllocator.SLOT_VIEW} ") }
+            .split(' ')[2].toFloat()
+        assertEquals(
+            "Coalescing must preserve cumulative aim displacement without dropping deltas",
+            finalXAt1000,
+            finalXAt125,
+            2.0f
+        )
+    }
+
+    @Test
+    fun synReportFusesRelativeXAndYIntoSingleDiagonalMoveAndKeepsExactCounters() = runTest {
+        val testDispatcher = StandardTestDispatcher(testScheduler)
+        val testScope = TestScope(testDispatcher)
+        var nowMs = 100L
+        val sink = BridgeFakeSink()
+        val (bridge, _) = createBridge(sink, testScope) { nowMs }
+
+        val viewNode = KeyNode(
+            id = 2L,
+            componentType = ComponentType.FPS_VIEW,
+            label = "VIEW",
+            xRatio = 0.72f,
+            yRatio = 0.50f
+        ).withControlConfig(
+            FpsViewConfig(
+                sensitivityX = 100,
+                sensitivityY = 100,
+                smoothAimCurve = false,
+                counterAcceleration = 0f
+            )
+        )
+        bridge.updateMapping(
+            newNodes = listOf(viewNode),
+            width = 2400,
+            height = 1080,
+            toggleKeyCode = KeyLabelMapper.CODE_MOUSE_MIDDLE,
+            processingRateHz = 1000
+        )
+        bridge.setGameInForeground(true)
+        bridge.setMouseMode(MouseControlMode.VIEW_LOCKED)
+
+        // Prime device as SYN-delimited
+        nowMs = 120L
+        bridge.processEvdevLine("/dev/input/event2: EV_REL REL_X 00000004")
+        bridge.processEvdevLine("/dev/input/event2: EV_SYN SYN_REPORT 00000000")
+        testDispatcher.scheduler.runCurrent()
+
+        val baseX = sink.commands.last { it.startsWith("M ${PointerSlotAllocator.SLOT_VIEW} ") }
+            .split(' ')[2].toFloat()
+        val baseY = sink.commands.last { it.startsWith("M ${PointerSlotAllocator.SLOT_VIEW} ") }
+            .split(' ')[3].toFloat()
+        val sinkBeforeFused = sink.commands.size
+
+        // Next hardware packet contains both REL_X and REL_Y separated until SYN_REPORT
+        nowMs = 125L
+        bridge.processEvdevLine("/dev/input/event2: EV_REL REL_X 00000010")
+        bridge.processEvdevLine("/dev/input/event2: EV_REL REL_Y 00000010")
+        testDispatcher.scheduler.runCurrent()
+        assertEquals(
+            "REL_X alone must wait for SYN_REPORT before flushing when mouse is SYN-delimited",
+            0,
+            sink.commands.subList(sinkBeforeFused, sink.commands.size)
+                .count { it.startsWith("M ${PointerSlotAllocator.SLOT_VIEW} ") }
+        )
+
+        bridge.processEvdevLine("/dev/input/event2: EV_SYN SYN_REPORT 00000000")
+        testDispatcher.scheduler.runCurrent()
+        val fusedMoves = sink.commands.subList(sinkBeforeFused, sink.commands.size)
+            .filter { it.startsWith("M ${PointerSlotAllocator.SLOT_VIEW} ") }
+        assertEquals("SYN_REPORT must emit a single fused diagonal move", 1, fusedMoves.size)
+        val parts = fusedMoves.first().split(' ')
+        assertTrue("Fused move X must advance", parts[2].toFloat() > baseX)
+        assertTrue("Fused move Y must advance", parts[3].toFloat() > baseY)
+
+        // Send burst inside 66 ms telemetry window, then send one packet after 80 ms so counters flush completely
+        for (i in 1..10) {
+            nowMs = 125L + i
+            bridge.processEvdevLine("/dev/input/event2: EV_REL REL_X 00000004")
+            bridge.processEvdevLine("/dev/input/event2: EV_SYN SYN_REPORT 00000000")
+            testDispatcher.scheduler.runCurrent()
+        }
+        nowMs = 380L
+        bridge.processEvdevLine("/dev/input/event2: EV_REL REL_X 00000004")
+        bridge.processEvdevLine("/dev/input/event2: EV_SYN SYN_REPORT 00000000")
+        testDispatcher.scheduler.runCurrent()
+
+        val diag = bridge.diagnostics.value
+        val expectedMoves = sink.commands.count { it.startsWith("M ${PointerSlotAllocator.SLOT_VIEW} ") }
+        assertEquals(
+            "Throttled diagnostics must preserve exact injectionsSent count across 1000 Hz bursts",
+            expectedMoves,
+            diag.injectionsSent
+        )
+        assertTrue("Observed mouse rate should be tracked when high-frequency SYN packets arrive", diag.observedMouseHz > 0)
+    }
+}

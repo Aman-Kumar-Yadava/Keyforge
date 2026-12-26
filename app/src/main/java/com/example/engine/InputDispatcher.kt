@@ -15,8 +15,10 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.BufferedReader
+import java.io.BufferedWriter
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
+import kotlin.math.roundToLong
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
@@ -40,7 +42,7 @@ private class DaemonTouchInjectionSink(
 ) : TouchInjectionSink {
 
     private var serverProcess: Process? = null
-    private var serverWriter: OutputStreamWriter? = null
+    private var serverWriter: BufferedWriter? = null
     private var stderrReaderThread: Thread? = null
 
     @Volatile
@@ -107,7 +109,7 @@ private class DaemonTouchInjectionSink(
 
             if (readyConfirmed) {
                 serverProcess = proc
-                serverWriter = OutputStreamWriter(proc.outputStream)
+                serverWriter = BufferedWriter(OutputStreamWriter(proc.outputStream, Charsets.UTF_8), 4096)
                 isReady = true
                 backendLabel = "MultiTouch ($engineShort)"
                 startStatusMonitor(reader)
@@ -171,7 +173,7 @@ private class DaemonTouchInjectionSink(
         if (!isReady || w == null) return false
         return runCatching {
             w.write(command)
-            w.write("\n")
+            w.write('\n'.code)
             w.flush()
             true
         }.getOrElse { err ->
@@ -225,6 +227,7 @@ class InputDispatcher(
         const val OWNER_JOYSTICK = "sys_joystick"
         const val OWNER_VIEW = "sys_view"
         const val OWNER_FIRE_VIEW = "sys_fire_view"
+        const val OWNER_FREE_LOOK = "sys_free_look"
         const val OWNER_CURSOR_CLICK = "sys_cursor_click"
         const val OWNER_SWIPE_PREFIX = "swipe_"
         const val OWNER_MACRO_PREFIX = "macro_"
@@ -357,11 +360,16 @@ class InputDispatcher(
     }
 
     private fun formatCoord(v: Float): String {
-        val roundedInt = v.toInt()
-        return if (kotlin.math.abs(v - roundedInt.toFloat()) < 0.05f) {
-            roundedInt.toString()
+        if (!v.isFinite()) return "0"
+        val tenths = (v * 10f).roundToLong()
+        val whole = tenths / 10L
+        val frac = kotlin.math.abs(tenths % 10L)
+        return if (frac == 0L) {
+            whole.toString()
+        } else if (tenths < 0L && whole == 0L) {
+            "-0.$frac"
         } else {
-            String.format(java.util.Locale.US, "%.1f", v)
+            "$whole.$frac"
         }
     }
 
@@ -498,30 +506,47 @@ class InputDispatcher(
         pointerUp(OWNER_JOYSTICK)
     }
 
+    private val cameraOwners = listOf(OWNER_VIEW, OWNER_FIRE_VIEW, OWNER_FREE_LOOK)
+
     /**
-     * Atomically hands off Slot 1 (PointerScope.VIEW_CAMERA) from OWNER_VIEW to OWNER_FIRE_VIEW,
-     * pressing down directly at (fireX, fireY) so firing and camera control begin together with
+     * Atomically hands off Slot 1 (PointerScope.VIEW_CAMERA) to [targetOwner] while lifting any
+     * previously active camera owner (View / Fire+View / Free Look) under dispatchLock, ensuring
      * zero overlap/double-rotation and without disturbing WASD (Slot 0) or action buttons (Slots 2..8).
      */
-    fun switchViewToFireView(
-        fireX: Float,
-        fireY: Float,
+    fun switchCameraOwner(
+        targetOwner: String,
+        x: Float,
+        y: Float,
         onInjection: () -> Unit = {}
     ): Boolean {
         val ok = synchronized(dispatchLock) {
             if (!sink.isReady || !isInjectionAllowed) return@synchronized false
-            if (slotAllocator.get(OWNER_VIEW) != null) {
-                pointerUp(OWNER_VIEW)
+            cameraOwners.forEach { owner ->
+                if (owner != targetOwner && slotAllocator.get(owner) != null) {
+                    pointerUp(owner)
+                }
             }
-            if (slotAllocator.get(OWNER_FIRE_VIEW) != null) {
-                pointerMove(OWNER_FIRE_VIEW, fireX, fireY)
+            if (slotAllocator.get(targetOwner) != null) {
+                pointerMove(targetOwner, x, y)
             } else {
-                pointerDown(OWNER_FIRE_VIEW, PointerScope.VIEW_CAMERA, fireX, fireY)
+                pointerDown(targetOwner, PointerScope.VIEW_CAMERA, x, y)
             }
         }
         if (ok) onInjection()
         return ok
     }
+
+    fun switchViewToFireView(
+        fireX: Float,
+        fireY: Float,
+        onInjection: () -> Unit = {}
+    ): Boolean = switchCameraOwner(OWNER_FIRE_VIEW, fireX, fireY, onInjection)
+
+    fun switchToFreeLook(
+        eyeX: Float,
+        eyeY: Float,
+        onInjection: () -> Unit = {}
+    ): Boolean = switchCameraOwner(OWNER_FREE_LOOK, eyeX, eyeY, onInjection)
 
     /**
      * Ordered FPS View camera pointer update using dedicated Slot 1.
@@ -534,9 +559,8 @@ class InputDispatcher(
         endY: Float,
         needsReanchor: Boolean,
         onInjection: () -> Unit = {}
-    ): Boolean = updateCameraDelta(
+    ): Boolean = updateCameraOwnerDelta(
         ownerKey = OWNER_VIEW,
-        otherOwnerKey = OWNER_FIRE_VIEW,
         anchorX = anchorX,
         anchorY = anchorY,
         endX = endX,
@@ -547,7 +571,7 @@ class InputDispatcher(
 
     /**
      * Ordered Fire + View camera drag pointer update using dedicated Slot 1.
-     * Atomically guarantees OWNER_VIEW is lifted so both can never steer camera simultaneously.
+     * Atomically lifts any competing Slot 1 owner so both can never steer camera simultaneously.
      */
     fun updateFireViewDelta(
         anchorX: Float,
@@ -556,9 +580,8 @@ class InputDispatcher(
         endY: Float,
         needsReanchor: Boolean,
         onInjection: () -> Unit = {}
-    ): Boolean = updateCameraDelta(
+    ): Boolean = updateCameraOwnerDelta(
         ownerKey = OWNER_FIRE_VIEW,
-        otherOwnerKey = OWNER_VIEW,
         anchorX = anchorX,
         anchorY = anchorY,
         endX = endX,
@@ -567,20 +590,42 @@ class InputDispatcher(
         onInjection = onInjection
     )
 
-    private fun updateCameraDelta(
-        ownerKey: String,
-        otherOwnerKey: String,
+    /**
+     * Ordered Free Look (Eye) camera drag pointer update using dedicated Slot 1.
+     * Atomically lifts any competing Slot 1 owner so both can never steer camera simultaneously.
+     */
+    fun updateFreeLookDelta(
         anchorX: Float,
         anchorY: Float,
         endX: Float,
         endY: Float,
         needsReanchor: Boolean,
-        onInjection: () -> Unit
+        onInjection: () -> Unit = {}
+    ): Boolean = updateCameraOwnerDelta(
+        ownerKey = OWNER_FREE_LOOK,
+        anchorX = anchorX,
+        anchorY = anchorY,
+        endX = endX,
+        endY = endY,
+        needsReanchor = needsReanchor,
+        onInjection = onInjection
+    )
+
+    fun updateCameraOwnerDelta(
+        ownerKey: String,
+        anchorX: Float,
+        anchorY: Float,
+        endX: Float,
+        endY: Float,
+        needsReanchor: Boolean,
+        onInjection: () -> Unit = {}
     ): Boolean {
         val ok = synchronized(dispatchLock) {
             if (!sink.isReady || !isInjectionAllowed) return@synchronized false
-            if (slotAllocator.get(otherOwnerKey) != null) {
-                pointerUp(otherOwnerKey)
+            cameraOwners.forEach { other ->
+                if (other != ownerKey && slotAllocator.get(other) != null) {
+                    pointerUp(other)
+                }
             }
             val existing = slotAllocator.get(ownerKey)
             if (existing == null) {
@@ -608,6 +653,10 @@ class InputDispatcher(
 
     fun releaseFireView() {
         pointerUp(OWNER_FIRE_VIEW)
+    }
+
+    fun releaseFreeLook() {
+        pointerUp(OWNER_FREE_LOOK)
     }
 
     fun stopJoystick() {

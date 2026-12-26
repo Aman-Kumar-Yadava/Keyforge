@@ -44,12 +44,21 @@ class CustomCursorEngine {
     private var lastHiddenXRatio: Float = 0.5f
     private var lastHiddenYRatio: Float = 0.5f
     private var editOverlayActive: Boolean = false
+    private var freeLookActive: Boolean = false
 
     fun setEditOverlayActive(active: Boolean): CursorSnapshot = synchronized(lock) {
         editOverlayActive = active
-        if (active && currentMode == MouseControlMode.VIEW_LOCKED) {
-            currentMode = MouseControlMode.CURSOR_VISIBLE
+        if (active) {
+            freeLookActive = false
+            if (currentMode == MouseControlMode.VIEW_LOCKED) {
+                currentMode = MouseControlMode.CURSOR_VISIBLE
+            }
         }
+        buildSnapshotLocked()
+    }
+
+    fun setFreeLookActive(active: Boolean): CursorSnapshot = synchronized(lock) {
+        freeLookActive = active
         buildSnapshotLocked()
     }
 
@@ -137,7 +146,7 @@ class CustomCursorEngine {
      * custom cursor enabled) OR inside FPS View Mode (VIEW_LOCKED) to keep the OS arrow hidden.
      */
     fun shouldHideSystemCursor(hidePointerInViewMode: Boolean): Boolean = synchronized(lock) {
-        if (editOverlayActive) return@synchronized true
+        if (editOverlayActive || freeLookActive) return@synchronized true
         when (currentMode) {
             MouseControlMode.VIEW_LOCKED -> hidePointerInViewMode
             MouseControlMode.CURSOR_VISIBLE, MouseControlMode.MOUSE_PICK -> customCursorEnabled
@@ -146,8 +155,7 @@ class CustomCursorEngine {
 
     private fun buildSnapshotLocked(): CursorSnapshot {
         val isPointerMode = editOverlayActive ||
-            currentMode == MouseControlMode.CURSOR_VISIBLE ||
-            currentMode == MouseControlMode.MOUSE_PICK
+            (!freeLookActive && (currentMode == MouseControlMode.CURSOR_VISIBLE || currentMode == MouseControlMode.MOUSE_PICK))
         val duplicateSuppressed = !editOverlayActive &&
             isPointerMode &&
             customCursorEnabled &&
@@ -156,6 +164,7 @@ class CustomCursorEngine {
 
         val showCustom = when {
             editOverlayActive -> true
+            freeLookActive -> false
             else -> isPointerMode &&
                 customCursorEnabled &&
                 (!preventDuplicateCursors || systemCursorState.isHiddenConfirmed)

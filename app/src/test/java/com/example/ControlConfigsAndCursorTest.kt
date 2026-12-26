@@ -38,6 +38,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import kotlinx.coroutines.flow.first
 import kotlin.math.abs
 
 @RunWith(RobolectricTestRunner::class)
@@ -670,5 +671,166 @@ class ControlConfigsAndCursorTest {
         )
         assertEquals(2, starter.size)
     }
-}
 
+    @Test
+    fun freeLookConfigRoundTripsUpgradesLegacyJsonAndPreservesLayeredAimPriority() {
+        val eyeNode = KeyNode(
+            id = 70L,
+            componentType = ComponentType.FREE_LOOK,
+            label = "Eye",
+            hotkeyCode = KeyEvent.KEYCODE_ALT_LEFT,
+            hotkeyLabel = "L-Alt",
+            xRatio = 0.78f,
+            yRatio = 0.28f
+        )
+        val initial = eyeNode.resolveControlConfig() as com.example.data.model.FreeLookConfig
+        assertEquals(ControlSettingsKind.FREE_LOOK, initial.kind)
+        assertEquals(com.example.data.model.FreeLookMode.HOLD, initial.mode)
+        assertTrue(initial.keepLookingAtEdge)
+
+        val custom = initial.copy(
+            hotkeyCode = KeyEvent.KEYCODE_C,
+            hotkeyLabel = "C",
+            mode = com.example.data.model.FreeLookMode.TOGGLE,
+            useViewSensitivity = false,
+            sensitivityX = 165,
+            sensitivityY = 120,
+            invertX = true,
+            cameraSpeed = 1.4f,
+            smoothAimCurve = false,
+            keepLookingAtEdge = true,
+            customDragBounds = true,
+            boundsLeft = 0.10f,
+            boundsTop = 0.08f,
+            boundsRight = 0.92f,
+            boundsBottom = 0.88f,
+            pressDelayMs = 15,
+            releaseDelayMs = 20
+        )
+        val saved = eyeNode.withControlConfig(custom)
+        assertEquals(TouchBehaviorType.HOLD, saved.touchType)
+        val roundTripped = saved.resolveControlConfig() as com.example.data.model.FreeLookConfig
+        assertEquals(custom, roundTripped)
+
+        // Dragging Eye icon on overlay must sync coordinates into FreeLookConfig too.
+        val moved = saved.withSyncedAnchor(0.84f, 0.34f)
+        val movedCfg = moved.resolveControlConfig() as com.example.data.model.FreeLookConfig
+        assertEquals(0.84f, movedCfg.xRatio, 0.001f)
+        assertEquals(0.34f, movedCfg.yRatio, 0.001f)
+
+        // Legacy Room DB row where FREE_LOOK node stored stale kind=FPS_VIEW must upgrade cleanly.
+        val legacyEye = eyeNode.copy(
+            hotkeyCode = KeyEvent.KEYCODE_V,
+            hotkeyLabel = "V",
+            sensitivityX = 142,
+            sensitivityY = 115,
+            configJson = """{"kind":"FPS_VIEW","sensitivityX":142,"sensitivityY":115,"invertX":true}"""
+        )
+        val upgraded = legacyEye.resolveControlConfig() as com.example.data.model.FreeLookConfig
+        assertEquals(ControlSettingsKind.FREE_LOOK, upgraded.kind)
+        assertEquals(KeyEvent.KEYCODE_V, upgraded.hotkeyCode)
+        assertEquals(142, upgraded.sensitivityX)
+        assertTrue(upgraded.invertX)
+
+        // ViewAimEngine layered priority: Fire + View > Free Look > FPS View without dropping deltas.
+        val engine = ViewAimEngine()
+        engine.configureFromConfig(2400, 1080, FpsViewConfig(sensitivityX = 100, sensitivityY = 100, smoothAimCurve = false))
+        engine.accumulateDelta(12f, 4f)
+        val (eyeX, eyeY) = engine.beginFreeLookHandoff(
+            eyeXRatio = 0.78f,
+            eyeYRatio = 0.28f,
+            useViewSensitivity = false,
+            sensitivityX = 140,
+            sensitivityY = 110,
+            invertX = false,
+            invertY = false,
+            cameraSpeed = 1.0f,
+            smoothAimCurve = false,
+            keepLookingAtEdge = true,
+            customDragBounds = false,
+            boundsLeft = 0.06f,
+            boundsTop = 0.06f,
+            boundsRight = 0.96f,
+            boundsBottom = 0.94f
+        )
+        assertTrue(engine.isFreeLookHandoffActive())
+        val eyeStep = engine.consumeStep(false)!!
+        assertEquals(eyeX, eyeStep.anchorX, 0.5f)
+        assertEquals(eyeY, eyeStep.anchorY, 0.5f)
+        assertTrue(eyeStep.endX > eyeX)
+
+        // Pushing to screen edge while Free Look active must clamp without lifting (needsReanchor == false).
+        engine.accumulateDelta(5000f, 0f)
+        val edgeStep = engine.consumeStep(false)!!
+        assertTrue(edgeStep.clampedAtEdge)
+        assertFalse("keepLookingAtEdge must prevent lifting finger at edge", edgeStep.needsReanchor)
+
+        // Preempt with Fire + View while Free Look stays staged underneath.
+        val (fireX, fireY) = engine.beginFireViewHandoff(
+            fireXRatio = 0.16f,
+            fireYRatio = 0.44f,
+            useViewSensitivity = true,
+            sensitivityX = 100,
+            sensitivityY = 100,
+            invertX = false,
+            invertY = false,
+            cameraSpeed = 1.0f,
+            smoothAimCurve = false,
+            keepFiringAtEdge = true,
+            customDragBounds = false,
+            boundsLeft = 0.08f,
+            boundsTop = 0.08f,
+            boundsRight = 0.96f,
+            boundsBottom = 0.94f
+        )
+        engine.accumulateDelta(10f, 0f)
+        val fireStep = engine.consumeStep(false)!!
+        assertEquals(fireX, fireStep.anchorX, 0.5f)
+        assertEquals(fireY, fireStep.anchorY, 0.5f)
+
+        // Ending Fire + View while Free Look is still held restores Free Look anchor directly!
+        engine.accumulateDelta(10f, 0f)
+        engine.endFireViewHandoff()
+        assertFalse(engine.isFireViewHandoffActive())
+        assertTrue(engine.isFreeLookHandoffActive())
+        val resumedEyeStep = engine.consumeStep(false)!!
+        assertEquals(eyeX, resumedEyeStep.anchorX, 0.5f)
+        assertEquals(eyeY, resumedEyeStep.anchorY, 0.5f)
+
+        // Ending Free Look returns to FPS View zone cleanly.
+        engine.endFreeLookHandoff()
+        assertFalse(engine.isFreeLookHandoffActive())
+        assertEquals(0.72f * 2400f, engine.defaultAnchor().first, 2f)
+    }
+
+    @Test
+    fun mouseProcessingRateSettingsPersistUpTo1000HzAndClampBounds() = kotlinx.coroutines.runBlocking {
+        kotlinx.coroutines.withTimeout(5000L) {
+            val defaults = com.example.data.model.AppPreferences()
+            assertEquals(500, defaults.mouseProcessingRateHz)
+            assertEquals(listOf(125, 250, 500, 1000), com.example.data.model.AppPreferences.PROCESSING_RATE_PRESETS_HZ)
+
+            val context = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+            val store = com.example.data.SettingsDataStore(context)
+
+            store.setMouseProcessingRateHz(1000)
+            val at1000 = store.preferencesFlow.first()
+            assertEquals(1000, at1000.mouseProcessingRateHz)
+            assertTrue(at1000.highPollingMode)
+
+            store.setMouseProcessingRateHz(5000)
+            val clampedHigh = store.preferencesFlow.first()
+            assertEquals(1000, clampedHigh.mouseProcessingRateHz)
+
+            store.setMouseProcessingRateHz(40)
+            val clampedLow = store.preferencesFlow.first()
+            assertEquals(125, clampedLow.mouseProcessingRateHz)
+            assertFalse(clampedLow.highPollingMode)
+
+            store.setHighPollingMode(true)
+            val restored = store.preferencesFlow.first()
+            assertEquals(500, restored.mouseProcessingRateHz)
+            assertTrue(restored.highPollingMode)
+        }
+    }
+}

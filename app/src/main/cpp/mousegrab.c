@@ -183,6 +183,7 @@ int main(int argc, char **argv) {
 
     printf("GRABBED:%s\n", path);
     fflush(stdout);
+    setvbuf(stdout, NULL, _IOFBF, 4096);
 
     struct pollfd pfds[2];
     pfds[0].fd = fd;
@@ -190,7 +191,7 @@ int main(int argc, char **argv) {
     pfds[1].fd = STDIN_FILENO;
     pfds[1].events = POLLIN;
 
-    struct input_event events[32];
+    struct input_event events[64];
     while (g_running) {
         pfds[0].revents = 0;
         pfds[1].revents = 0;

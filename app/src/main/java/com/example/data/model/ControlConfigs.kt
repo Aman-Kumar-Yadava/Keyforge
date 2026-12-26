@@ -12,6 +12,7 @@ enum class ControlSettingsKind(val title: String) {
     MOVEMENT_WASD("Movement Settings (WASD)"),
     FPS_VIEW("FPS View Settings"),
     FIRE_VIEW("Fire + View Settings"),
+    FREE_LOOK("Free Look (Eye) Settings"),
     NORMAL_TAP("Tap Settings"),
     HOLD("Hold Settings"),
     REPEATED_TAP("Repeated Tap Settings"),
@@ -49,6 +50,11 @@ enum class MousePickActivation(val label: String) {
 enum class AimScopeMode(val label: String) {
     HOLD("Hold to Aim"),
     TOGGLE("Toggle Aim")
+}
+
+enum class FreeLookMode(val label: String) {
+    HOLD("Hold While Key Held"),
+    TOGGLE("Toggle On / Off")
 }
 
 sealed interface ControlConfig {
@@ -147,6 +153,31 @@ data class FireViewConfig(
     val releaseDelayMs: Int = 0
 ) : ControlConfig {
     override val kind: ControlSettingsKind get() = ControlSettingsKind.FIRE_VIEW
+}
+
+data class FreeLookConfig(
+    val hotkeyCode: Int = KeyEvent.KEYCODE_ALT_LEFT,
+    val hotkeyLabel: String = "L-Alt",
+    val xRatio: Float = 0.78f,
+    val yRatio: Float = 0.28f,
+    val mode: FreeLookMode = FreeLookMode.HOLD,
+    val useViewSensitivity: Boolean = true,
+    val sensitivityX: Int = 104,
+    val sensitivityY: Int = 118,
+    val invertX: Boolean = false,
+    val invertY: Boolean = false,
+    val cameraSpeed: Float = 1.0f,
+    val smoothAimCurve: Boolean = true,
+    val keepLookingAtEdge: Boolean = true,
+    val customDragBounds: Boolean = false,
+    val boundsLeft: Float = 0.06f,
+    val boundsTop: Float = 0.06f,
+    val boundsRight: Float = 0.96f,
+    val boundsBottom: Float = 0.94f,
+    val pressDelayMs: Int = 0,
+    val releaseDelayMs: Int = 0
+) : ControlConfig {
+    override val kind: ControlSettingsKind get() = ControlSettingsKind.FREE_LOOK
 }
 
 data class TapConfig(
@@ -332,6 +363,28 @@ object ControlConfigCodec {
                 o.put("pressDelayMs", config.pressDelayMs)
                 o.put("releaseDelayMs", config.releaseDelayMs)
             }
+            is FreeLookConfig -> {
+                o.put("hotkeyCode", config.hotkeyCode)
+                o.put("hotkeyLabel", config.hotkeyLabel)
+                o.put("xRatio", config.xRatio.toDouble())
+                o.put("yRatio", config.yRatio.toDouble())
+                o.put("mode", config.mode.name)
+                o.put("useViewSensitivity", config.useViewSensitivity)
+                o.put("sensitivityX", config.sensitivityX)
+                o.put("sensitivityY", config.sensitivityY)
+                o.put("invertX", config.invertX)
+                o.put("invertY", config.invertY)
+                o.put("cameraSpeed", config.cameraSpeed.toDouble())
+                o.put("smoothAimCurve", config.smoothAimCurve)
+                o.put("keepLookingAtEdge", config.keepLookingAtEdge)
+                o.put("customDragBounds", config.customDragBounds)
+                o.put("boundsLeft", config.boundsLeft.toDouble())
+                o.put("boundsTop", config.boundsTop.toDouble())
+                o.put("boundsRight", config.boundsRight.toDouble())
+                o.put("boundsBottom", config.boundsBottom.toDouble())
+                o.put("pressDelayMs", config.pressDelayMs)
+                o.put("releaseDelayMs", config.releaseDelayMs)
+            }
             is TapConfig -> {
                 o.put("hotkeyCode", config.hotkeyCode)
                 o.put("hotkeyLabel", config.hotkeyLabel)
@@ -414,6 +467,35 @@ object ControlConfigCodec {
             val kind = runCatching {
                 ControlSettingsKind.valueOf(o.optString("kind"))
             }.getOrElse { return synthesizeFromNode(fallbackNode) }
+
+            if (fallbackNode.componentType == ComponentType.FREE_LOOK && kind != ControlSettingsKind.FREE_LOOK) {
+                return FreeLookConfig(
+                    hotkeyCode = if (fallbackNode.hotkeyCode != 0 && fallbackNode.hotkeyCode != -8) {
+                        fallbackNode.hotkeyCode
+                    } else {
+                        KeyEvent.KEYCODE_ALT_LEFT
+                    },
+                    hotkeyLabel = fallbackNode.hotkeyLabel.takeIf { it.isNotBlank() && it != "Mouse-Move" } ?: "L-Alt",
+                    xRatio = fallbackNode.xRatio.coerceIn(0.03f, 0.97f),
+                    yRatio = fallbackNode.yRatio.coerceIn(0.05f, 0.95f),
+                    mode = if (fallbackNode.touchType == TouchBehaviorType.HOLD) FreeLookMode.TOGGLE else FreeLookMode.HOLD,
+                    useViewSensitivity = true,
+                    sensitivityX = o.optInt("sensitivityX", fallbackNode.sensitivityX).coerceIn(1, 1000),
+                    sensitivityY = o.optInt("sensitivityY", fallbackNode.sensitivityY).coerceIn(1, 1000),
+                    invertX = o.optBoolean("invertX", false),
+                    invertY = o.optBoolean("invertY", false),
+                    cameraSpeed = o.optDouble("cameraSpeed", 1.0).toFloat().coerceIn(0.3f, 2.5f),
+                    smoothAimCurve = o.optBoolean("smoothAimCurve", fallbackNode.smoothAimCurve),
+                    keepLookingAtEdge = true,
+                    customDragBounds = fallbackNode.customViewFrame,
+                    boundsLeft = if (fallbackNode.customViewFrame) fallbackNode.viewFrameLeft.coerceIn(0.02f, 0.85f) else 0.06f,
+                    boundsTop = if (fallbackNode.customViewFrame) fallbackNode.viewFrameTop.coerceIn(0.02f, 0.80f) else 0.06f,
+                    boundsRight = if (fallbackNode.customViewFrame) fallbackNode.viewFrameRight.coerceIn(0.15f, 0.98f) else 0.96f,
+                    boundsBottom = if (fallbackNode.customViewFrame) fallbackNode.viewFrameBottom.coerceIn(0.15f, 0.98f) else 0.94f,
+                    pressDelayMs = fallbackNode.pressDelayMs.coerceIn(0, 500),
+                    releaseDelayMs = fallbackNode.releaseDelayMs.coerceIn(0, 500)
+                )
+            }
 
             when (kind) {
                 ControlSettingsKind.MOVEMENT_WASD -> MovementConfig(
@@ -504,6 +586,36 @@ object ControlConfigCodec {
                     customDragBounds = o.optBoolean("customDragBounds", fallbackNode.customViewFrame),
                     boundsLeft = o.optDouble("boundsLeft", 0.08).toFloat().coerceIn(0.02f, 0.85f),
                     boundsTop = o.optDouble("boundsTop", 0.08).toFloat().coerceIn(0.02f, 0.80f),
+                    boundsRight = o.optDouble("boundsRight", 0.96).toFloat().coerceIn(0.15f, 0.98f),
+                    boundsBottom = o.optDouble("boundsBottom", 0.94).toFloat().coerceIn(0.15f, 0.98f),
+                    pressDelayMs = o.optInt("pressDelayMs", fallbackNode.pressDelayMs).coerceIn(0, 500),
+                    releaseDelayMs = o.optInt("releaseDelayMs", fallbackNode.releaseDelayMs).coerceIn(0, 500)
+                )
+                ControlSettingsKind.FREE_LOOK -> FreeLookConfig(
+                    hotkeyCode = o.optInt(
+                        "hotkeyCode",
+                        if (fallbackNode.hotkeyCode != 0) fallbackNode.hotkeyCode else KeyEvent.KEYCODE_ALT_LEFT
+                    ),
+                    hotkeyLabel = o.optString(
+                        "hotkeyLabel",
+                        fallbackNode.hotkeyLabel.ifBlank { "L-Alt" }
+                    ).ifBlank { "L-Alt" },
+                    xRatio = o.optDouble("xRatio", fallbackNode.xRatio.toDouble()).toFloat().coerceIn(0.03f, 0.97f),
+                    yRatio = o.optDouble("yRatio", fallbackNode.yRatio.toDouble()).toFloat().coerceIn(0.05f, 0.95f),
+                    mode = runCatching {
+                        FreeLookMode.valueOf(o.optString("mode", FreeLookMode.HOLD.name))
+                    }.getOrDefault(FreeLookMode.HOLD),
+                    useViewSensitivity = o.optBoolean("useViewSensitivity", true),
+                    sensitivityX = o.optInt("sensitivityX", fallbackNode.sensitivityX).coerceIn(1, 1000),
+                    sensitivityY = o.optInt("sensitivityY", fallbackNode.sensitivityY).coerceIn(1, 1000),
+                    invertX = o.optBoolean("invertX", false),
+                    invertY = o.optBoolean("invertY", false),
+                    cameraSpeed = o.optDouble("cameraSpeed", 1.0).toFloat().coerceIn(0.3f, 2.5f),
+                    smoothAimCurve = o.optBoolean("smoothAimCurve", fallbackNode.smoothAimCurve),
+                    keepLookingAtEdge = o.optBoolean("keepLookingAtEdge", true),
+                    customDragBounds = o.optBoolean("customDragBounds", fallbackNode.customViewFrame),
+                    boundsLeft = o.optDouble("boundsLeft", 0.06).toFloat().coerceIn(0.02f, 0.85f),
+                    boundsTop = o.optDouble("boundsTop", 0.06).toFloat().coerceIn(0.02f, 0.80f),
                     boundsRight = o.optDouble("boundsRight", 0.96).toFloat().coerceIn(0.15f, 0.98f),
                     boundsBottom = o.optDouble("boundsBottom", 0.94).toFloat().coerceIn(0.15f, 0.98f),
                     pressDelayMs = o.optInt("pressDelayMs", fallbackNode.pressDelayMs).coerceIn(0, 500),
@@ -611,7 +723,7 @@ object ControlConfigCodec {
             centerYRatio = node.yRatio.coerceIn(0.20f, 0.90f),
             radiusDp = node.radiusDp.coerceIn(24f, 76f)
         )
-        ComponentType.FPS_VIEW, ComponentType.FREE_LOOK -> FpsViewConfig(
+        ComponentType.FPS_VIEW -> FpsViewConfig(
             sensitivityX = node.sensitivityX.coerceIn(1, 1000),
             sensitivityY = node.sensitivityY.coerceIn(1, 1000),
             mouseAcceleration = node.mouseAcceleration.coerceIn(0f, 3.0f),
@@ -636,6 +748,25 @@ object ControlConfigCodec {
             switchedSensitivityY = node.switchedSensitivityY.coerceIn(1, 1000),
             hidePointerInViewMode = if (node.configJson.isBlank()) true else node.switchMouseDisplay,
             mouseDisplayPosition = node.mouseDisplayPosition
+        )
+        ComponentType.FREE_LOOK -> FreeLookConfig(
+            hotkeyCode = if (node.hotkeyCode != 0 && node.hotkeyCode != -8) node.hotkeyCode else KeyEvent.KEYCODE_ALT_LEFT,
+            hotkeyLabel = node.hotkeyLabel.takeIf { it.isNotBlank() && it != "Mouse-Move" } ?: "L-Alt",
+            xRatio = node.xRatio.coerceIn(0.03f, 0.97f),
+            yRatio = node.yRatio.coerceIn(0.05f, 0.95f),
+            mode = if (node.touchType == TouchBehaviorType.HOLD) FreeLookMode.TOGGLE else FreeLookMode.HOLD,
+            useViewSensitivity = true,
+            sensitivityX = node.sensitivityX.coerceIn(1, 1000),
+            sensitivityY = node.sensitivityY.coerceIn(1, 1000),
+            smoothAimCurve = node.smoothAimCurve,
+            keepLookingAtEdge = true,
+            customDragBounds = node.customViewFrame,
+            boundsLeft = if (node.customViewFrame) node.viewFrameLeft.coerceIn(0.02f, 0.85f) else 0.06f,
+            boundsTop = if (node.customViewFrame) node.viewFrameTop.coerceIn(0.02f, 0.80f) else 0.06f,
+            boundsRight = if (node.customViewFrame) node.viewFrameRight.coerceIn(0.15f, 0.98f) else 0.96f,
+            boundsBottom = if (node.customViewFrame) node.viewFrameBottom.coerceIn(0.15f, 0.98f) else 0.94f,
+            pressDelayMs = node.pressDelayMs.coerceIn(0, 500),
+            releaseDelayMs = node.releaseDelayMs.coerceIn(0, 500)
         )
         ComponentType.FIRE_VIEW -> FireViewConfig(
             viewInputCode = -8,
@@ -823,6 +954,24 @@ fun KeyNode.withControlConfig(config: ControlConfig): KeyNode {
             releaseDelayMs = config.releaseDelayMs.coerceIn(0, 500),
             configJson = encoded
         )
+        is FreeLookConfig -> copy(
+            hotkeyCode = config.hotkeyCode,
+            hotkeyLabel = config.hotkeyLabel,
+            xRatio = config.xRatio.coerceIn(0.03f, 0.97f),
+            yRatio = config.yRatio.coerceIn(0.05f, 0.95f),
+            sensitivityX = config.sensitivityX.coerceIn(1, 1000),
+            sensitivityY = config.sensitivityY.coerceIn(1, 1000),
+            smoothAimCurve = config.smoothAimCurve,
+            customViewFrame = config.customDragBounds,
+            viewFrameLeft = config.boundsLeft.coerceIn(0.02f, 0.85f),
+            viewFrameTop = config.boundsTop.coerceIn(0.02f, 0.80f),
+            viewFrameRight = config.boundsRight.coerceIn(0.15f, 0.98f),
+            viewFrameBottom = config.boundsBottom.coerceIn(0.15f, 0.98f),
+            touchType = if (config.mode == FreeLookMode.TOGGLE) TouchBehaviorType.HOLD else TouchBehaviorType.PRESS,
+            pressDelayMs = config.pressDelayMs.coerceIn(0, 500),
+            releaseDelayMs = config.releaseDelayMs.coerceIn(0, 500),
+            configJson = encoded
+        )
         is TapConfig -> copy(
             hotkeyCode = config.hotkeyCode,
             hotkeyLabel = config.hotkeyLabel,
@@ -998,6 +1147,7 @@ fun KeyNode.withSyncedAnchor(
         )
         is FpsViewConfig -> cfg.copy(anchorXRatio = nx, anchorYRatio = ny)
         is FireViewConfig -> cfg.copy(xRatio = nx, yRatio = ny)
+        is FreeLookConfig -> cfg.copy(xRatio = nx, yRatio = ny)
         is TapConfig -> cfg.copy(xRatio = nx, yRatio = ny)
         is HoldConfig -> cfg.copy(xRatio = nx, yRatio = ny)
         is RepeatedTapConfig -> cfg.copy(xRatio = nx, yRatio = ny)

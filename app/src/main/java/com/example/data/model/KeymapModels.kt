@@ -275,6 +275,8 @@ data class InputBridgeDiagnostics(
     val systemCursorState: SystemCursorState = SystemCursorState.VISIBLE,
     val customCursorVisible: Boolean = false,
     val cursorStatusMessage: String? = null,
+    val processingRateHz: Int = 500,
+    val observedMouseHz: Int = 0,
     val lastRawEvent: String = "No input captured yet",
     val lastError: String? = null
 )
@@ -288,6 +290,7 @@ data class AppPreferences(
     val showTouchRipples: Boolean = true,
     val autoStartOverlayOnLaunch: Boolean = true,
     val highPollingMode: Boolean = true,
+    val mouseProcessingRateHz: Int = 500,
     val hideMousePointerInViewMode: Boolean = true,
     val customCursorEnabled: Boolean = true,
     val customCursorStyle: CustomCursorStyle = CustomCursorStyle.ARROW,
@@ -302,4 +305,10 @@ data class AppPreferences(
     val enableEvdevCapture: Boolean = true,
     val preferredKeyboardDescriptor: String = "",
     val preferredMouseDescriptor: String = ""
-)
+) {
+    companion object {
+        const val MIN_PROCESSING_RATE_HZ = 125
+        const val MAX_PROCESSING_RATE_HZ = 1000
+        val PROCESSING_RATE_PRESETS_HZ = listOf(125, 250, 500, 1000)
+    }
+}

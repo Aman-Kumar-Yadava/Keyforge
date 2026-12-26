@@ -55,12 +55,15 @@ import com.example.MainActivity
 import com.example.R
 import com.example.data.BattlegroundButtonCatalog
 import com.example.data.model.AimScopeConfig
+import com.example.data.model.AppPreferences
 import com.example.data.model.ButtonCategory
 import com.example.data.model.ComponentType
 import com.example.data.model.ControlConfigCodec
 import com.example.data.model.CustomCursorStyle
 import com.example.data.model.FireViewConfig
 import com.example.data.model.FpsViewConfig
+import com.example.data.model.FreeLookConfig
+import com.example.data.model.FreeLookMode
 import com.example.data.model.HoldConfig
 import com.example.data.model.KeyNode
 import com.example.data.model.MacroConfig
@@ -179,6 +182,7 @@ class KeymapOverlayService : Service() {
     private var showLabels: Boolean = true
     private var hidePointerInViewMode: Boolean = true
     private var highPollingMode: Boolean = true
+    private var mouseProcessingRateHz: Int = AppPreferences().mouseProcessingRateHz
     private var hapticsEnabled: Boolean = true
     private var showTouchRipples: Boolean = true
     private var customCursorEnabled: Boolean = true
@@ -206,6 +210,7 @@ class KeymapOverlayService : Service() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val pendingCursorSnapshot = AtomicReference<CursorSnapshot?>(null)
     private val cursorUiScheduled = AtomicBoolean(false)
+    private val cursorPostPending = AtomicBoolean(false)
     // Display VSYNC-aligned callback (60/90/120/144Hz) for tear-free, lowest-latency cursor motion.
     private val cursorFrameCallback = Choreographer.FrameCallback {
         cursorUiScheduled.set(false)
@@ -217,6 +222,7 @@ class KeymapOverlayService : Service() {
         }
     }
     private val scheduleCursorFrameRunnable = Runnable {
+        cursorPostPending.set(false)
         scheduleCursorFrameOnMain()
     }
     private val pkgRegex = Regex("""\b([a-zA-Z][a-zA-Z0-9_]*(?:\.[a-zA-Z0-9_]+)+)/[A-Za-z0-9_.$]+""")
@@ -405,7 +411,11 @@ class KeymapOverlayService : Service() {
         serviceScope.launch {
             val prefs = app.container.settingsStore.preferencesFlow.first()
             hidePointerInViewMode = prefs.hideMousePointerInViewMode
-            highPollingMode = prefs.highPollingMode
+            mouseProcessingRateHz = prefs.mouseProcessingRateHz.coerceIn(
+                AppPreferences.MIN_PROCESSING_RATE_HZ,
+                AppPreferences.MAX_PROCESSING_RATE_HZ
+            )
+            highPollingMode = mouseProcessingRateHz >= 250
             hapticsEnabled = prefs.hapticsEnabled
             showTouchRipples = prefs.showTouchRipples
             customCursorEnabled = prefs.customCursorEnabled
@@ -460,7 +470,7 @@ class KeymapOverlayService : Service() {
                 pendingCursorSnapshot.set(snap)
                 if (Looper.myLooper() == Looper.getMainLooper()) {
                     scheduleCursorFrameOnMain()
-                } else {
+                } else if (!cursorUiScheduled.get() && cursorPostPending.compareAndSet(false, true)) {
                     mainHandler.post(scheduleCursorFrameRunnable)
                 }
             }
@@ -499,6 +509,16 @@ class KeymapOverlayService : Service() {
             app.container.settingsStore.preferencesFlow
                 .drop(1)
                 .collect { prefs ->
+                    val clampedRate = prefs.mouseProcessingRateHz.coerceIn(
+                        AppPreferences.MIN_PROCESSING_RATE_HZ,
+                        AppPreferences.MAX_PROCESSING_RATE_HZ
+                    )
+                    if (mouseProcessingRateHz != clampedRate) {
+                        mouseProcessingRateHz = clampedRate
+                        highPollingMode = clampedRate >= 250
+                        app.container.inputBridge.setProcessingRateHz(clampedRate)
+                    }
+
                     val changed = customCursorEnabled != prefs.customCursorEnabled ||
                         customCursorStyle != prefs.customCursorStyle ||
                         customCursorSizeDp != prefs.customCursorSizeDp ||
@@ -648,6 +668,7 @@ class KeymapOverlayService : Service() {
         Choreographer.getInstance().removeFrameCallback(cursorFrameCallback)
         pendingCursorSnapshot.set(null)
         cursorUiScheduled.set(false)
+        cursorPostPending.set(false)
         removeViewSafe(bubbleView)
         bubbleView = null
         removeViewSafe(quickMenuView)
@@ -687,7 +708,8 @@ class KeymapOverlayService : Service() {
             toggleKeyCode = toggleModeKeyCode,
             hidePointerInViewMode = hidePointerInViewMode,
             highPollingMode = highPollingMode,
-            density = resources.displayMetrics.density
+            density = resources.displayMetrics.density,
+            processingRateHz = mouseProcessingRateHz
         )
     }
 
@@ -1530,6 +1552,7 @@ class KeymapOverlayService : Service() {
                             } else {
                                 target.withControlConfig(curCfg.copy(hotkeyCode = code, hotkeyLabel = label))
                             }
+                            is FreeLookConfig -> target.withControlConfig(curCfg.copy(hotkeyCode = code, hotkeyLabel = label))
                             is SwipeConfig -> target.withControlConfig(curCfg.copy(hotkeyCode = code, hotkeyLabel = label))
                             is MacroConfig -> target.withControlConfig(curCfg.copy(hotkeyCode = code, hotkeyLabel = label))
                             is TapConfig -> target.withControlConfig(curCfg.copy(hotkeyCode = code, hotkeyLabel = label))
@@ -1750,6 +1773,42 @@ class KeymapOverlayService : Service() {
                         showNodeSettingsSheet(index, onChanged)
                     }
                     addRowBtn("Vertical Sens (Y): ${cfg.sensitivityY} (+5)") {
+                        val nextY = if (cfg.sensitivityY >= 250) 40 else cfg.sensitivityY + 10
+                        workingNodes[index] = node.withControlConfig(cfg.copy(sensitivityY = nextY, useViewSensitivity = false))
+                        onChanged()
+                        showNodeSettingsSheet(index, onChanged)
+                    }
+                }
+                is FreeLookConfig -> {
+                    addRowBtn("Free Look Hotkey: ${cfg.hotkeyLabel} (Capture)", "#FF0EA5E9") {
+                        showCapturePrompt(index, "freeLookTrigger", allowMouseMove = false) {
+                            onChanged()
+                            showNodeSettingsSheet(index, onChanged)
+                        }
+                    }
+                    addRowBtn("Mode: ${cfg.mode.label} (Tap to switch)") {
+                        val nextMode = if (cfg.mode == FreeLookMode.HOLD) FreeLookMode.TOGGLE else FreeLookMode.HOLD
+                        workingNodes[index] = node.withControlConfig(cfg.copy(mode = nextMode))
+                        onChanged()
+                        showNodeSettingsSheet(index, onChanged)
+                    }
+                    addRowBtn("Match FPS View Sens: ${if (cfg.useViewSensitivity) "ON" else "OFF"}") {
+                        workingNodes[index] = node.withControlConfig(cfg.copy(useViewSensitivity = !cfg.useViewSensitivity))
+                        onChanged()
+                        showNodeSettingsSheet(index, onChanged)
+                    }
+                    addRowBtn("Keep Looking at Edge: ${if (cfg.keepLookingAtEdge) "ON" else "OFF"}") {
+                        workingNodes[index] = node.withControlConfig(cfg.copy(keepLookingAtEdge = !cfg.keepLookingAtEdge))
+                        onChanged()
+                        showNodeSettingsSheet(index, onChanged)
+                    }
+                    addRowBtn("Horizontal Sens (X): ${cfg.sensitivityX} (+10)") {
+                        val nextX = if (cfg.sensitivityX >= 250) 40 else cfg.sensitivityX + 10
+                        workingNodes[index] = node.withControlConfig(cfg.copy(sensitivityX = nextX, useViewSensitivity = false))
+                        onChanged()
+                        showNodeSettingsSheet(index, onChanged)
+                    }
+                    addRowBtn("Vertical Sens (Y): ${cfg.sensitivityY} (+10)") {
                         val nextY = if (cfg.sensitivityY >= 250) 40 else cfg.sensitivityY + 10
                         workingNodes[index] = node.withControlConfig(cfg.copy(sensitivityY = nextY, useViewSensitivity = false))
                         onChanged()
@@ -2512,6 +2571,7 @@ class KeymapOverlayService : Service() {
                 ComponentType.JOYSTICK -> "WASD"
                 ComponentType.FPS_VIEW -> if (node.xRatio < 0.52f) "VIEW\n→R" else "VIEW"
                 ComponentType.FIRE_VIEW -> "FIRE\nVIEW"
+                ComponentType.FREE_LOOK -> "EYE\n${node.hotkeyLabel.ifBlank { "L-Alt" }}"
                 ComponentType.SWIPE -> "SWIPE\n${node.hotkeyLabel.ifBlank { "Unset" }}"
                 ComponentType.MACRO -> {
                     val cnt = MacroStepCodec.parse((node.resolveControlConfig() as? MacroConfig)?.stepsJson ?: node.macroStepsJson).size

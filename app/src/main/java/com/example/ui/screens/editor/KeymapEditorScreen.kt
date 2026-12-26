@@ -44,14 +44,10 @@ import androidx.compose.material.icons.rounded.PlayCircleOutline
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Swipe
 import androidx.compose.material.icons.rounded.Visibility
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -100,6 +96,8 @@ import com.example.data.model.SwipeConfig
 import com.example.data.model.MacroConfig
 import com.example.engine.KeyLabelMapper
 import com.example.ui.EditorUiState
+import com.example.ui.components.KeymapExportDialog
+import com.example.ui.components.KeymapImportDialog
 import com.example.ui.components.colorForNodeTag
 import com.example.ui.theme.KfAmberWarning
 import com.example.ui.theme.KfConfigBlue
@@ -139,8 +137,10 @@ fun KeymapEditorScreen(
     onToggleTestMode: () -> Unit,
     onKeyTestTriggered: (String) -> Unit,
     onSave: () -> Unit,
-    onShare: () -> Unit,
-    onImportJson: (String) -> Unit,
+    onExportJson: ((String, String) -> Unit) -> Unit,
+    onShareJsonFile: (String, String) -> Unit,
+    onImportJson: (String, (Result<Int>) -> Unit) -> Unit,
+    onShowMessage: (String) -> Unit,
     onExit: () -> Unit,
     modifier: Modifier = Modifier,
     diagnostics: InputBridgeDiagnostics? = null
@@ -156,7 +156,7 @@ fun KeymapEditorScreen(
     }
 
     var showImportDialog by remember { mutableStateOf(false) }
-    var importText by remember { mutableStateOf("") }
+    var exportPayload by remember { mutableStateOf<Pair<String, String>?>(null) }
     var activeRippleNodeIndex by remember { mutableStateOf<Int?>(null) }
 
     val focusRequester = remember { FocusRequester() }
@@ -697,7 +697,15 @@ fun KeymapEditorScreen(
                         testTag = "editor_save_button"
                     )
                     ToolbarDivider()
-                    ToolbarAction("Share", onClick = onShare, testTag = "editor_share_button")
+                    ToolbarAction(
+                        "Export",
+                        onClick = {
+                            onExportJson { title, json ->
+                                exportPayload = title to json
+                            }
+                        },
+                        testTag = "editor_share_button"
+                    )
                     ToolbarDivider()
                     ToolbarAction("Import", onClick = { showImportDialog = true }, testTag = "editor_import_button")
                     ToolbarDivider()
@@ -754,6 +762,7 @@ fun KeymapEditorScreen(
             ) {
                 if (selectedNode != null && state.selectedNodeIndex != null) {
                     val hasSeparateView = state.nodes.any { it.enabled && it.componentType == ComponentType.FPS_VIEW }
+                    val hasAnyView = hasSeparateView || state.nodes.any { it.enabled && it.componentType == ComponentType.FIRE_VIEW }
                     NodeConfigPanel(
                         node = selectedNode,
                         onUpdate = { fn -> onUpdateNode(state.selectedNodeIndex, fn) },
@@ -761,6 +770,7 @@ fun KeymapEditorScreen(
                         onClose = onCloseNodeSettings,
                         diagnostics = diagnostics,
                         hasSeparateViewNode = hasSeparateView,
+                        hasAnyViewReference = hasAnyView,
                         modifier = Modifier
                             .fillMaxWidth(0.46f)
                             .fillMaxHeight()
@@ -776,6 +786,7 @@ fun KeymapEditorScreen(
             ) {
                 if (selectedNode != null && state.selectedNodeIndex != null) {
                     val hasSeparateView = state.nodes.any { it.enabled && it.componentType == ComponentType.FPS_VIEW }
+                    val hasAnyView = hasSeparateView || state.nodes.any { it.enabled && it.componentType == ComponentType.FIRE_VIEW }
                     NodeConfigPanel(
                         node = selectedNode,
                         onUpdate = { fn -> onUpdateNode(state.selectedNodeIndex, fn) },
@@ -783,6 +794,7 @@ fun KeymapEditorScreen(
                         onClose = onCloseNodeSettings,
                         diagnostics = diagnostics,
                         hasSeparateViewNode = hasSeparateView,
+                        hasAnyViewReference = hasAnyView,
                         modifier = Modifier
                             .fillMaxWidth()
                             .fillMaxHeight(0.60f)
@@ -813,32 +825,23 @@ fun KeymapEditorScreen(
     }
 
     if (showImportDialog) {
-        AlertDialog(
-            onDismissRequest = { showImportDialog = false },
-            containerColor = KfPanelSurface,
-            title = { Text("Import Keymap JSON", color = KfTextPrimary) },
-            text = {
-                OutlinedTextField(
-                    value = importText,
-                    onValueChange = { importText = it },
-                    placeholder = { Text("Paste exported KeyForge JSON here…") },
-                    minLines = 5,
-                    maxLines = 8,
-                    modifier = Modifier.fillMaxWidth()
-                )
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        onImportJson(importText)
-                        showImportDialog = false
-                        importText = ""
-                    }
-                ) { Text("Import") }
-            },
-            dismissButton = {
-                TextButton(onClick = { showImportDialog = false }) { Text("Cancel") }
+        KeymapImportDialog(
+            title = "Import Layout into Editor",
+            fixedPackageName = state.gamePackageName.ifBlank { null },
+            onDismiss = { showImportDialog = false },
+            onConfirmImport = { json, _, onResult ->
+                onImportJson(json) { res -> onResult(res) }
             }
+        )
+    }
+
+    exportPayload?.let { (title, json) ->
+        KeymapExportDialog(
+            profileTitle = title,
+            json = json,
+            onDismiss = { exportPayload = null },
+            onShareFile = { onShareJsonFile(title, json) },
+            onShowMessage = onShowMessage
         )
     }
 }
@@ -962,7 +965,23 @@ private fun OverlayNodeBadge(
                     )
                 }
             }
-            ComponentType.FREE_LOOK -> Icon(Icons.Rounded.Visibility, contentDescription = "Free look", tint = accent, modifier = Modifier.size(20.dp))
+            ComponentType.FREE_LOOK -> {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center,
+                    modifier = Modifier.padding(horizontal = 3.dp)
+                ) {
+                    Icon(Icons.Rounded.Visibility, contentDescription = "Free look", tint = accent, modifier = Modifier.size(16.dp))
+                    Text(
+                        text = node.hotkeyLabel.ifBlank { "L-Alt" },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color.White,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
             ComponentType.MOUSE_SCROLL -> Icon(Icons.Rounded.Mouse, contentDescription = "Mouse scroll", tint = accent, modifier = Modifier.size(20.dp))
             ComponentType.SWIPE -> {
                 Column(
