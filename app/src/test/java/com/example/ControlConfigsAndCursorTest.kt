@@ -833,4 +833,44 @@ class ControlConfigsAndCursorTest {
             assertTrue(restored.highPollingMode)
         }
     }
+
+    @Test
+    fun viewAimEngineVelocityNormalizationMatchesBetween125HzAnd1000Hz() {
+        val cfg = FpsViewConfig(
+            sensitivityX = 100,
+            sensitivityY = 100,
+            mouseAcceleration = 1.6f,
+            counterAcceleration = 6.0f,
+            smoothAimCurve = false
+        )
+
+        val engine125 = ViewAimEngine().apply { configureFromConfig(2400, 1080, cfg) }
+        // Prime first timestamp at 100 ms, then simulate 5 intervals of 8 ms (total 120 raw counts in 40 ms)
+        engine125.accumulateDelta(24f, 0f)
+        engine125.consumeStep(false, nowMs = 100L)
+        var totalDisp125 = 0f
+        for (i in 1..5) {
+            engine125.accumulateDelta(24f, 0f)
+            val step = engine125.consumeStep(false, nowMs = 100L + i * 8L)!!
+            totalDisp125 += (step.endX - step.anchorX)
+        }
+
+        val engine1000 = ViewAimEngine().apply { configureFromConfig(2400, 1080, cfg) }
+        // Prime first timestamp at 100 ms, then simulate 40 intervals of 1 ms (same 120 raw counts in 40 ms)
+        engine1000.accumulateDelta(3f, 0f)
+        engine1000.consumeStep(false, nowMs = 100L)
+        var totalDisp1000 = 0f
+        for (i in 1..40) {
+            engine1000.accumulateDelta(3f, 0f)
+            val step = engine1000.consumeStep(false, nowMs = 100L + i)!!
+            totalDisp1000 += (step.endX - step.anchorX)
+        }
+
+        assertEquals(
+            "Same physical hand speed must turn camera the same amount at 125 Hz and 1000 Hz",
+            totalDisp125,
+            totalDisp1000,
+            1.0f
+        )
+    }
 }

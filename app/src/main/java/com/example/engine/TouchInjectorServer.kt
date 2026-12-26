@@ -745,6 +745,8 @@ object TouchInjectorServer {
                     cancelEv.recycle()
                     active.fill(false)
                     consecutiveFailures = 0
+                    println("ERR:STATE_RESET")
+                    System.out.flush()
                 }
             }
         } else {

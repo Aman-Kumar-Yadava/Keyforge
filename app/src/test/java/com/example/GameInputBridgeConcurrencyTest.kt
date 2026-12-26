@@ -1270,6 +1270,71 @@ class GameInputBridgeConcurrencyTest {
     }
 
     @Test
+    fun keyboardGrabRetryAndAutoFallbackBehavior() = runTest {
+        val testDispatcher = StandardTestDispatcher(testScheduler)
+        val testScope = TestScope(testDispatcher)
+        val context: Context = ApplicationProvider.getApplicationContext()
+        val pm = PrivilegeManager(context)
+        val sink = BridgeFakeSink()
+        val dispatcher = InputDispatcher(privilegeManager = pm, customSink = sink, scope = testScope)
+        dispatcher.startServer()
+
+        var autoKeyboardPath: String? = "/dev/input/event3"
+        val bridge = GameInputBridge(
+            privilegeManager = pm,
+            dispatcher = dispatcher,
+            onMouseModeChanged = {},
+            scope = testScope,
+            commandScope = testScope,
+            clockMs = { 100L },
+            autoMousePathProvider = { "/dev/input/event4" },
+            autoKeyboardPathProvider = { autoKeyboardPath }
+        )
+
+        bridge.updateMapping(
+            listOf(KeyNode(id = 1L, componentType = ComponentType.JOYSTICK, label = "WASD", xRatio = 0.16f, yRatio = 0.72f)),
+            2400,
+            1080,
+            KeyLabelMapper.CODE_MOUSE_MIDDLE
+        )
+        bridge.setGameInForeground(true)
+
+        // Hold W before grab update: switching/retrying same auto keyboard path must preserve held W!
+        bridge.processEvdevLine("/dev/input/event3: EV_KEY KEY_W DOWN")
+        testDispatcher.scheduler.runCurrent()
+        assertTrue(bridge.keyboardState.isHeld(KeyEvent.KEYCODE_W))
+
+        assertEquals(3, bridge.remainingKeyboardGrabRetries())
+        repeat(3) {
+            bridge.updateKeyboardGrab(true)
+        }
+        assertEquals(0, bridge.remainingKeyboardGrabRetries())
+        assertFalse(bridge.isKeyboardGrabLost)
+        assertTrue("Held W must remain intact during same-keyboard grab retries", bridge.keyboardState.isHeld(KeyEvent.KEYCODE_W))
+
+        // Combo dongle fallback: if keyboard and mouse resolve to the same evdev path, skip keyboard grab cleanly without crashing.
+        autoKeyboardPath = "/dev/input/event4"
+        bridge.onDeviceConnected(
+            com.example.data.model.InputDeviceInfo(
+                id = 10,
+                descriptor = "usb-kbd-1",
+                name = "Mechanical Keyboard",
+                vendorId = 1,
+                productId = 3,
+                isExternal = true,
+                isKeyboard = true,
+                isMouse = false,
+                hasRelativeMotion = false,
+                isVirtual = false,
+                evdevPath = "/dev/input/event4"
+            )
+        )
+        assertEquals(3, bridge.remainingKeyboardGrabRetries())
+        bridge.updateKeyboardGrab(true)
+        assertEquals(2, bridge.remainingKeyboardGrabRetries())
+    }
+
+    @Test
     fun freeLookHoldsEyeTouchDragsWithoutDroppingAndArbitratesSeamlesslyWithViewAndFireView() = runTest {
         val testDispatcher = StandardTestDispatcher(testScheduler)
         val testScope = TestScope(testDispatcher)
@@ -1423,7 +1488,7 @@ class GameInputBridgeConcurrencyTest {
     }
 
     @Test
-    fun freeLookToggleModeSuppressesCursorAndSurvivesMouseSynDroppedBeforeCleanExit() = runTest {
+    fun freeLookIgnoredInCursorModesAndToggleWorksSafelyInViewMode() = runTest {
         val testDispatcher = StandardTestDispatcher(testScheduler)
         val testScope = TestScope(testDispatcher)
         var nowMs = 100L
@@ -1452,23 +1517,44 @@ class GameInputBridgeConcurrencyTest {
 
         bridge.updateMapping(listOf(wasd, toggleEye), 2400, 1080, KeyLabelMapper.CODE_MOUSE_MIDDLE)
         bridge.setGameInForeground(true)
-        // Start in CURSOR_VISIBLE so custom cursor is initially visible!
+
+        // 1) In CURSOR_VISIBLE (inventory / map), pressing Free Look key MUST NOT drag from Eye or hide cursor!
         bridge.setMouseMode(MouseControlMode.CURSOR_VISIBLE)
         assertTrue(bridge.customCursorEngine.snapshot().shouldShowCustomCursor)
+        val cursorStartX = bridge.customCursorEngine.snapshot().xPx
 
-        // Hold W while toggling Free Look ON
+        bridge.processEvdevLine("/dev/input/event1: EV_KEY KEY_LEFTALT DOWN")
+        nowMs = 116L
+        bridge.processEvdevLine("/dev/input/event2: EV_REL REL_X 00000020")
+        bridge.processEvdevLine("/dev/input/event2: EV_SYN SYN_REPORT 00000000")
+        testDispatcher.scheduler.runCurrent()
+        assertNull("Free Look MUST NOT trigger in CURSOR_VISIBLE mode", dispatcher.slotAllocator.get(InputDispatcher.OWNER_FREE_LOOK))
+        assertTrue("Cursor must keep moving normally in CURSOR_VISIBLE", bridge.customCursorEngine.snapshot().xPx > cursorStartX)
+        assertTrue("Custom cursor must remain visible", bridge.customCursorEngine.snapshot().shouldShowCustomCursor)
+        bridge.processEvdevLine("/dev/input/event1: EV_KEY KEY_LEFTALT UP")
+        testDispatcher.scheduler.runCurrent()
+
+        // In MOUSE_PICK mode too, Free Look MUST NOT trigger!
+        bridge.setMouseMode(MouseControlMode.MOUSE_PICK)
+        bridge.processEvdevLine("/dev/input/event1: EV_KEY KEY_LEFTALT DOWN")
+        bridge.processEvdevLine("/dev/input/event1: EV_KEY KEY_LEFTALT UP")
+        testDispatcher.scheduler.runCurrent()
+        assertNull("Free Look MUST NOT trigger in MOUSE_PICK mode", dispatcher.slotAllocator.get(InputDispatcher.OWNER_FREE_LOOK))
+
+        // 2) Switch to VIEW_LOCKED -> Free Look toggle works normally alongside WASD
+        bridge.setMouseMode(MouseControlMode.VIEW_LOCKED)
+        assertFalse(bridge.customCursorEngine.snapshot().shouldShowCustomCursor)
+
         bridge.processEvdevLine("/dev/input/event1: EV_KEY KEY_W DOWN")
         bridge.processEvdevLine("/dev/input/event1: EV_KEY KEY_LEFTALT DOWN")
         testDispatcher.scheduler.runCurrent()
-        assertNotNull(dispatcher.slotAllocator.get(InputDispatcher.OWNER_FREE_LOOK))
-        assertFalse("Custom cursor must hide while Free Look is active", bridge.customCursorEngine.snapshot().shouldShowCustomCursor)
+        assertNotNull("Free Look activates cleanly in VIEW_LOCKED", dispatcher.slotAllocator.get(InputDispatcher.OWNER_FREE_LOOK))
 
-        // Releasing L-Alt in TOGGLE mode MUST keep Free Look active and keep custom cursor hidden!
+        // Releasing L-Alt in TOGGLE mode MUST keep Free Look active!
         bridge.processEvdevLine("/dev/input/event1: EV_KEY KEY_LEFTALT UP")
         testDispatcher.scheduler.runCurrent()
         assertNotNull("TOGGLE mode must keep Free Look latched after Key Up", dispatcher.slotAllocator.get(InputDispatcher.OWNER_FREE_LOOK))
 
-        // Mouse motion in CURSOR_VISIBLE still steers Free Look while toggled ON!
         nowMs = 150L
         bridge.processEvdevLine("/dev/input/event2: EV_REL REL_X 0000001c")
         bridge.processEvdevLine("/dev/input/event2: EV_SYN SYN_REPORT 00000000")
@@ -1481,14 +1567,25 @@ class GameInputBridgeConcurrencyTest {
         assertNotNull("WASD on Slot 0 must remain held across mouse SYN_DROPPED", dispatcher.slotAllocator.get(InputDispatcher.OWNER_JOYSTICK))
         assertNotNull("Toggled Free Look must re-anchor cleanly on mouse SYN_DROPPED", dispatcher.slotAllocator.get(InputDispatcher.OWNER_FREE_LOOK))
 
-        // Second press toggles Free Look OFF and restores custom cursor!
+        // Second press toggles Free Look OFF cleanly
         bridge.processEvdevLine("/dev/input/event1: EV_KEY KEY_LEFTALT DOWN")
         bridge.processEvdevLine("/dev/input/event1: EV_KEY KEY_LEFTALT UP")
         testDispatcher.scheduler.runCurrent()
         assertNull("Second toggle press must release Free Look", dispatcher.slotAllocator.get(InputDispatcher.OWNER_FREE_LOOK))
-        assertTrue("Custom cursor must restore cleanly after exiting Free Look", bridge.customCursorEngine.snapshot().shouldShowCustomCursor)
 
-        // Foreground loss cleanly releases any active Free Look latch too
+        // Re-toggle Free Look ON, then switch to CURSOR_VISIBLE -> Free Look releases & cursor restores!
+        bridge.processEvdevLine("/dev/input/event1: EV_KEY KEY_LEFTALT DOWN")
+        bridge.processEvdevLine("/dev/input/event1: EV_KEY KEY_LEFTALT UP")
+        testDispatcher.scheduler.runCurrent()
+        assertNotNull(dispatcher.slotAllocator.get(InputDispatcher.OWNER_FREE_LOOK))
+
+        bridge.setMouseMode(MouseControlMode.CURSOR_VISIBLE)
+        testDispatcher.scheduler.runCurrent()
+        assertNull("Switching to CURSOR_VISIBLE must release active Free Look", dispatcher.slotAllocator.get(InputDispatcher.OWNER_FREE_LOOK))
+        assertTrue("Custom cursor must restore cleanly after switching to CURSOR_VISIBLE", bridge.customCursorEngine.snapshot().shouldShowCustomCursor)
+
+        // Foreground loss cleanly releases any active Free Look in VIEW_LOCKED too
+        bridge.setMouseMode(MouseControlMode.VIEW_LOCKED)
         bridge.processEvdevLine("/dev/input/event1: EV_KEY KEY_LEFTALT DOWN")
         testDispatcher.scheduler.runCurrent()
         assertNotNull(dispatcher.slotAllocator.get(InputDispatcher.OWNER_FREE_LOOK))

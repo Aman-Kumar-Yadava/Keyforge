@@ -370,4 +370,46 @@ class InputDispatcherTest {
         assertEquals(0, dispatcher.activeSlotCount())
         assertEquals(listOf("D", "U", "D", "U"), sink.commands.map { it.substringBefore(" ") })
     }
+
+    @Test
+    fun pointerMoveRespectsInjectionPermissionWhilePointerUpRemainsAllowedAndStateResetClearsAll() = runTest {
+        val sink = FakeTouchSink()
+        val dispatcher = createDispatcher(sink, this)
+        assertTrue(dispatcher.startServer())
+
+        // Allocate pointer manually via allocator after injection disabled -> move must fail, release must still work.
+        assertTrue(dispatcher.pointerDown("hold_btn", PointerScope.GAME_ACTION, 500f, 500f))
+        sink.commands.clear()
+
+        // Directly guard: if slot is present while injection disabled, pointerMove refuses to send M,
+        // while pointerUp always cleanly lifts the pointer.
+        val slot = dispatcher.slotAllocator.get("hold_btn")
+        assertNotNull(slot)
+        dispatcher.setInjectionAllowed(false)
+        assertEquals(0, dispatcher.activeSlotCount())
+        // Simulate an active slot lingering at race boundary, then block injection:
+        dispatcher.setInjectionAllowed(true)
+        assertTrue(dispatcher.pointerDown("hold_btn", PointerScope.GAME_ACTION, 500f, 500f))
+        // Move succeeds while allowed
+        assertTrue(dispatcher.pointerMove("hold_btn", 520f, 520f))
+        // ERR:STATE_RESET reported by daemon clears all client slots cleanly
+        var reportedError: String? = null
+        dispatcher.setErrorListener { reportedError = it }
+        sink.commands.clear()
+        dispatcher.handleDaemonError("Injector reported: ERR:STATE_RESET")
+        assertEquals(0, dispatcher.activeSlotCount())
+        assertTrue(sink.commands.contains("R"))
+        assertEquals("Injector reported: ERR:STATE_RESET", reportedError)
+
+        // With injection disallowed and a slot still present, pointerMove must refuse to emit M,
+        // while pointerUp still emits U and cleanly frees the slot.
+        dispatcher.setInjectionAllowed(false)
+        assertNotNull(dispatcher.slotAllocator.acquire("race_btn", PointerScope.GAME_ACTION, 500f, 500f))
+        sink.commands.clear()
+        assertFalse(dispatcher.pointerMove("race_btn", 540f, 540f))
+        assertFalse(sink.commands.any { it.startsWith("M ") })
+        assertTrue(dispatcher.pointerUp("race_btn", 500f, 500f))
+        assertTrue(sink.commands.any { it.startsWith("U ") })
+        assertEquals(0, dispatcher.activeSlotCount())
+    }
 }

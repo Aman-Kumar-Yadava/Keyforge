@@ -261,14 +261,19 @@ class InputDispatcher(
     private val sink: TouchInjectionSink = customSink ?: DaemonTouchInjectionSink(
         privilegeManager = privilegeManager,
         appApkPath = appApkPath,
-        onDaemonError = { msg ->
-            lastErrorMessage = msg
-            onErrorListener?.invoke(msg)
-        },
+        onDaemonError = { msg -> handleDaemonError(msg) },
         onCursorState = { state, msg ->
             onCursorStateListener?.invoke(state, msg)
         }
     )
+
+    internal fun handleDaemonError(msg: String) {
+        lastErrorMessage = msg
+        if (msg.contains("ERR:STATE_RESET")) {
+            stopAll()
+        }
+        onErrorListener?.invoke(msg)
+    }
 
     val isServerReady: Boolean
         get() = sink.isReady
@@ -374,6 +379,7 @@ class InputDispatcher(
     }
 
     fun pointerMove(ownerKey: String, x: Float, y: Float): Boolean = synchronized(dispatchLock) {
+        if (!isInjectionAllowed) return false
         val ptr = slotAllocator.update(ownerKey, x, y) ?: return false
         return sendRaw("M ${ptr.slot} ${formatCoord(x)} ${formatCoord(y)}")
     }

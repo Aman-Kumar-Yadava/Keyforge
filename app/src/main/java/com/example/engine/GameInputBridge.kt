@@ -73,7 +73,8 @@ class GameInputBridge(
     private val commandScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1)),
     private val clockMs: () -> Long = { System.currentTimeMillis() },
     private val appContext: Context? = null,
-    private val autoMousePathProvider: (() -> String?)? = null
+    private val autoMousePathProvider: (() -> String?)? = null,
+    private val autoKeyboardPathProvider: (() -> String?)? = null
 ) {
     val keyboardState = KeyboardStateManager()
     val mouseModeMachine = MouseModeMachine(initialMode = MouseControlMode.CURSOR_VISIBLE)
@@ -88,12 +89,19 @@ class GameInputBridge(
     @Volatile
     private var grabProcess: Process? = null
     private var grabJob: Job? = null
+    @Volatile
+    private var keyboardGrab: Process? = null
+    @Volatile
+    private var requestedKeyboardPath: String? = null
     private val evdevLock = Any()
     @Volatile
     private var activeGrabbedPath: String? = null
     @Volatile
+    private var activeKeyboardGrabbedPath: String? = null
+    @Volatile
     private var isCaptureRunning: Boolean = false
     private val grabFailureCount = AtomicInteger(0)
+    private val kbGrabFailureCount = AtomicInteger(0)
     val isCaptureActive: Boolean
         get() = captureJob?.isActive == true
     val isMouseGrabLost: Boolean
@@ -101,9 +109,17 @@ class GameInputBridge(
             isGameInForeground &&
             grabProcess == null &&
             grabFailureCount.get() < MAX_GRAB_RETRIES
+    val isKeyboardGrabLost: Boolean
+        get() = isCaptureRunning &&
+            isGameInForeground &&
+            keyboardGrab == null &&
+            kbGrabFailureCount.get() < MAX_GRAB_RETRIES
 
     internal fun remainingMouseGrabRetries(): Int =
         (MAX_GRAB_RETRIES - grabFailureCount.get()).coerceAtLeast(0)
+
+    internal fun remainingKeyboardGrabRetries(): Int =
+        (MAX_GRAB_RETRIES - kbGrabFailureCount.get()).coerceAtLeast(0)
     private var viewIdleJob: Job? = null
     private var viewTrailingFlushJob: Job? = null
     private val lastAbsXByDevice = ConcurrentHashMap<String, Int>()
@@ -369,11 +385,13 @@ class GameInputBridge(
     }
 
     fun updateDeviceFilters(keyboardEvdevPath: String?, mouseEvdevPath: String?) {
+        val prevKb = preferredKeyboardPath
         val prevMouse = preferredMousePath
         preferredKeyboardPath = keyboardEvdevPath?.takeIf { it.isNotBlank() }
         preferredMousePath = mouseEvdevPath?.takeIf { it.isNotBlank() }
-        if (prevMouse != preferredMousePath) {
+        if (prevMouse != preferredMousePath || prevKb != preferredKeyboardPath) {
             grabFailureCount.set(0)
+            kbGrabFailureCount.set(0)
             if (isCaptureRunning && isGameInForeground) {
                 updateMouseGrab(true)
             }
@@ -468,6 +486,7 @@ class GameInputBridge(
             dispatcher.stopAll()
         } else if (inForeground && !prev) {
             grabFailureCount.set(0)
+            kbGrabFailureCount.set(0)
             viewAimEngine.resetAnchor()
             if (isCaptureRunning) {
                 updateMouseGrab(true)
@@ -532,6 +551,7 @@ class GameInputBridge(
 
     fun onDeviceConnected(device: InputDeviceInfo) {
         grabFailureCount.set(0)
+        kbGrabFailureCount.set(0)
         if (device.isMouse && isGameInForeground) {
             syncSystemCursorVisibility()
         }
@@ -675,6 +695,7 @@ class GameInputBridge(
 
     fun startCapture() {
         grabFailureCount.set(0)
+        kbGrabFailureCount.set(0)
         stopCaptureInternal(keepForeground = isGameInForeground)
         val engine = privilegeManager.status.value.activeEngine
         if (engine != ActiveEngineState.ROOT_READY && engine != ActiveEngineState.SHIZUKU_READY) {
@@ -787,12 +808,107 @@ class GameInputBridge(
     }
 
     private fun shouldSkipObservedLine(line: String): Boolean {
-        val grabbed = activeGrabbedPath ?: return false
-        return line.startsWith("$grabbed:")
+        val grabbed = activeGrabbedPath
+        if (grabbed != null && line.startsWith("$grabbed:")) return true
+        val kbGrabbed = activeKeyboardGrabbedPath
+        if (kbGrabbed != null && line.startsWith("$kbGrabbed:")) return true
+        return false
+    }
+
+    @Synchronized
+    internal fun updateKeyboardGrab(grab: Boolean) {
+        val path = if (grab) {
+            preferredKeyboardPath?.takeIf { it.isNotBlank() }
+                ?: autoKeyboardPathProvider?.invoke()?.takeIf { it.isNotBlank() }
+        } else null
+        // Already grabbing this keyboard: leave it alone so held keys are never dropped or stuck on mouse restarts.
+        if (path != null && keyboardGrab != null && path == requestedKeyboardPath) return
+        val prevRequestedPath = requestedKeyboardPath
+        requestedKeyboardPath = path
+
+        val oldProc = keyboardGrab
+        keyboardGrab = null
+        activeKeyboardGrabbedPath = null
+        runCatching { oldProc?.outputStream?.close() }
+        runCatching { oldProc?.destroy() }
+        if (prevRequestedPath != null && prevRequestedPath != path && grab) {
+            synchronized(evdevLock) {
+                if (keyboardState.hasKeysForDevice(prevRequestedPath)) {
+                    handleSynDropped(prevRequestedPath)
+                }
+            }
+        }
+        if (path == null) {
+            if (grab) kbGrabFailureCount.incrementAndGet()
+            return
+        }
+
+        val resolvedMouse = preferredMousePath?.takeIf { it.isNotBlank() }
+            ?: autoMousePathProvider?.invoke()?.takeIf { it.isNotBlank() }
+        if (!isValidEvdevPath(path) || path == preferredMousePath || path == resolvedMouse) {
+            kbGrabFailureCount.incrementAndGet()
+            return
+        }
+
+        val dir = appContext?.applicationInfo?.nativeLibraryDir ?: run {
+            kbGrabFailureCount.incrementAndGet()
+            return
+        }
+        val binFile = File(dir, "libmousegrab.so")
+        if (!binFile.exists() || !binFile.canExecute()) {
+            kbGrabFailureCount.incrementAndGet()
+            return
+        }
+
+        val proc = privilegeManager.openPrivilegedStreamProcess(
+            "exec '${binFile.absolutePath}' '$path'"
+        ) ?: run {
+            kbGrabFailureCount.incrementAndGet()
+            return
+        }
+        keyboardGrab = proc
+        scope.launch(Dispatchers.IO) {
+            var kbGrabConfirmed = false
+            runCatching {
+                BufferedReader(InputStreamReader(proc.inputStream)).use { reader ->
+                    reader.forEachLine { line ->
+                        when {
+                            line.startsWith("GRABBED:") -> {
+                                val confirmed = line.removePrefix("GRABBED:").trim()
+                                if (confirmed == path) {
+                                    kbGrabConfirmed = true
+                                    kbGrabFailureCount.set(0)
+                                    activeKeyboardGrabbedPath = confirmed
+                                    Log.i(TAG, "Exclusive keyboard EVIOCGRAB active on $confirmed")
+                                }
+                            }
+                            line.startsWith("open:") || line.startsWith("grab:") -> {
+                                Log.w(TAG, "keyboard grab error: ${line.trim()}")
+                            }
+                            else -> {
+                                synchronized(evdevLock) { processEvdevLine(line) }
+                            }
+                        }
+                    }
+                }
+            }
+            if (keyboardGrab === proc) {
+                keyboardGrab = null
+                activeKeyboardGrabbedPath = null
+                requestedKeyboardPath = null
+                if (!kbGrabConfirmed) {
+                    kbGrabFailureCount.incrementAndGet()
+                }
+                synchronized(evdevLock) {
+                    if (keyboardState.hasKeysForDevice(path)) handleSynDropped(path)
+                }
+            }
+        }
     }
 
     @Synchronized
     internal fun updateMouseGrab(grab: Boolean) {
+        updateKeyboardGrab(grab)
         grabJob?.cancel()
         grabJob = null
         val oldProc = grabProcess
@@ -1846,8 +1962,8 @@ class GameInputBridge(
 
         // Free Look (Eye) button: holds touch at Eye button and steers camera with mouse movement
         // without changing character facing or interrupting WASD / Fire + View.
-        val allowFreeLookTrigger = mouseModeMachine.mode == MouseControlMode.VIEW_LOCKED ||
-            (keyCode != KeyLabelMapper.CODE_MOUSE_LEFT && keyCode != KeyLabelMapper.CODE_MOUSE_RIGHT)
+        // Active only in FPS View mode so opening inventory/map in cursor mode never drags from Eye.
+        val allowFreeLookTrigger = mouseModeMachine.mode == MouseControlMode.VIEW_LOCKED
         if (allowFreeLookTrigger) {
             val freeLookNode = findFreeLookNodeForKey(keyCode, pressedLabel)
             if (freeLookNode != null) {

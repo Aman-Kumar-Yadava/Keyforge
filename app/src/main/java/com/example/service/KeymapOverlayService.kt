@@ -612,6 +612,12 @@ class KeymapOverlayService : Service() {
                 ) {
                     lastRestart = now
                     app.container.inputBridge.updateMouseGrab(true)
+                } else if (isTargetAppVisible &&
+                    app.container.inputBridge.isKeyboardGrabLost &&
+                    now - lastRestart > 5000L
+                ) {
+                    lastRestart = now
+                    app.container.inputBridge.updateKeyboardGrab(true)
                 }
 
                 delay(1000L)

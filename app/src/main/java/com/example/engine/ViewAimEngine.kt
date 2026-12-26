@@ -383,6 +383,7 @@ class ViewAimEngine {
             smoothedDx = 0f
             smoothedDy = 0f
         }
+        val dtMs = if (nowMs > 0L && lastConsumeMs > 0L) (nowMs - lastConsumeMs).coerceIn(1L, 16L).toFloat() else 8f
         if (nowMs > 0L) lastConsumeMs = nowMs
 
         val cfg = viewConfig
@@ -414,8 +415,8 @@ class ViewAimEngine {
         val sensX = baseSensX.coerceIn(1, 1000)
         val sensY = baseSensY.coerceIn(1, 1000)
 
-        // Velocity magnitude for acceleration & counter-acceleration curves
-        val mag = sqrt(rawDx * rawDx + rawDy * rawDy)
+        // Velocity magnitude normalized to an 8 ms reference step so acceleration/damping stay invariant across polling rates
+        val mag = sqrt(rawDx * rawDx + rawDy * rawDy) * (8f / dtMs)
         val accelSetting = if (useOwnOverrideTuning) 0f else (cfg?.mouseAcceleration ?: 0f).coerceIn(0f, 3.0f)
         val accelGain = if (accelSetting > 0.01f) {
             1f + (mag / 45f).coerceAtMost(2.5f) * accelSetting * 0.45f

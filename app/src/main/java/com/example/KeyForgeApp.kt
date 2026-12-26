@@ -42,7 +42,8 @@ class AppContainer(application: Application) {
         dispatcher = inputDispatcher,
         onMouseModeChanged = { mode -> onMouseModeCallback?.invoke(mode) },
         appContext = application,
-        autoMousePathProvider = { deviceRegistry.findBestMouse("")?.evdevPath }
+        autoMousePathProvider = { deviceRegistry.findBestMouse("")?.evdevPath },
+        autoKeyboardPathProvider = { deviceRegistry.findBestKeyboard("")?.evdevPath }
     )
 
     fun syncDeviceFlags() {
