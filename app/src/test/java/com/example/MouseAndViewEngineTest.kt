@@ -242,4 +242,35 @@ class MouseAndViewEngineTest {
         val map = DeviceRegistry.parseGeteventP(sample)
         assertEquals("/dev/input/event5", map["USB Gaming Receiver"])
     }
+
+    @Test
+    fun wideDefaultViewBoundsSupportLongSweepsWithoutEarlyLift() {
+        val engine = ViewAimEngine()
+        engine.configure(
+            2400,
+            1080,
+            baseViewNode(
+                xRatio = 0.55f,
+                yRatio = 0.44f,
+                sensX = 100,
+                smooth = false,
+                customFrame = false,
+                preventFreeze = true
+            )
+        )
+        val bounds = engine.frameBounds()
+        assertEquals(2400f * 0.05f, bounds.minX, 1f)
+        assertEquals(2400f * 0.98f, bounds.maxX, 1f)
+        assertEquals(1080f * 0.04f, bounds.minY, 1f)
+        assertEquals(1080f * 0.96f, bounds.maxY, 1f)
+
+        // Sweep far left (~1015px) continuously -> previously hit 0.52f and lifted; now must stay down!
+        repeat(10) {
+            engine.accumulateDelta(-70f, 0f)
+            val step = engine.consumeStep(false)
+            assertNotNull(step)
+            assertFalse("Wide swipe left step #$it should stay continuous without re-anchor", step!!.needsReanchor)
+        }
+    }
 }
+

@@ -220,10 +220,12 @@ class ViewAimEngine {
             )
         } else {
             ViewFrameBounds(
-                minX = screenWidth * 0.52f,
-                maxX = screenWidth * 0.96f,
-                minY = screenHeight * 0.12f,
-                maxY = screenHeight * 0.88f
+                // The finger touches down on the right side, but may then drag
+                // across most of the screen, so it has to lift far less often.
+                minX = screenWidth * 0.05f,
+                maxX = screenWidth * 0.98f,
+                minY = screenHeight * 0.04f,
+                maxY = screenHeight * 0.96f
             )
         }
     }

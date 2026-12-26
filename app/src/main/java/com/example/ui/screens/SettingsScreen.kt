@@ -29,6 +29,7 @@ import androidx.compose.material.icons.rounded.Mouse
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -54,8 +55,10 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.example.R
 import com.example.data.model.AppPreferences
 import com.example.data.model.CustomCursorStyle
 import com.example.data.model.EnginePreference
@@ -222,6 +225,44 @@ fun SettingsScreen(
                                 style = MaterialTheme.typography.labelSmall,
                                 color = KfTextSecondary
                             )
+                        }
+                    }
+
+                    if (!status.mouseGrabBinaryPresent || diagnostics.isMouseGrabBinaryMissing) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Surface(
+                            color = KfAmberWarning.copy(alpha = 0.14f),
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, KfAmberWarning.copy(alpha = 0.7f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("settings_missing_mousegrab_warning")
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(10.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.WarningAmber,
+                                    contentDescription = null,
+                                    tint = KfAmberWarning,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = stringResource(R.string.missing_mousegrab_title),
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = KfAmberWarning
+                                    )
+                                    Text(
+                                        text = stringResource(R.string.missing_mousegrab_desc),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = KfTextPrimary
+                                    )
+                                }
+                            }
                         }
                     }
                 }

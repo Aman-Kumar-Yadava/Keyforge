@@ -52,26 +52,23 @@ class KeyForgeRepository(
             return existing.activeProfileId
         }
         val template = PresetTemplates.bestTemplateForPackage(packageName)
-        val profileId = dao.insertProfile(
-            KeymapProfile(
-                gamePackageName = packageName,
-                name = "${template.title}",
-                description = template.description,
-                isActive = true
-            ).toEntity()
-        )
-        dao.insertNodes(template.nodes.map { it.toEntity(profileIdOverride = profileId) })
-        dao.upsertGame(
-            GameEntry(
+        return dao.insertGameWithProfileAndNodes(
+            game = GameEntry(
                 packageName = packageName,
                 displayName = displayName,
                 category = category,
                 lastPlayedAt = System.currentTimeMillis(),
-                activeProfileId = profileId,
+                activeProfileId = 0L,
                 isFavorite = false
-            ).toEntity()
+            ).toEntity(),
+            profile = KeymapProfile(
+                gamePackageName = packageName,
+                name = template.title,
+                description = template.description,
+                isActive = true
+            ).toEntity(),
+            nodes = template.nodes.map { it.toEntity(profileIdOverride = 0L) }
         )
-        return profileId
     }
 
     suspend fun removeGame(packageName: String) {
@@ -83,8 +80,7 @@ class KeyForgeRepository(
     }
 
     suspend fun setActiveProfile(packageName: String, profileId: Long) {
-        dao.setActiveProfileFlag(packageName, profileId)
-        dao.updateActiveProfile(packageName, profileId)
+        dao.setActiveProfileTransaction(packageName, profileId)
     }
 
     suspend fun saveProfileNodes(
@@ -93,14 +89,12 @@ class KeyForgeRepository(
         overlayOpacity: Float? = null,
         showKeyLabels: Boolean? = null
     ) {
-        dao.replaceNodesForProfile(profileId, nodes.map { it.toEntity(profileId) })
-        val current = dao.getProfileById(profileId) ?: return
-        dao.updateProfile(
-            current.copy(
-                updatedAt = System.currentTimeMillis(),
-                overlayOpacity = overlayOpacity ?: current.overlayOpacity,
-                showKeyLabels = showKeyLabels ?: current.showKeyLabels
-            )
+        dao.saveProfileAndNodesTransaction(
+            profileId = profileId,
+            nodes = nodes.map { it.toEntity(profileId) },
+            updatedAt = System.currentTimeMillis(),
+            overlayOpacity = overlayOpacity,
+            showKeyLabels = showKeyLabels
         )
     }
 
@@ -109,16 +103,15 @@ class KeyForgeRepository(
         template: PresetTemplate,
         customName: String? = null
     ): Long {
-        val profileId = dao.insertProfile(
-            KeymapProfile(
+        return dao.insertProfileWithNodes(
+            profile = KeymapProfile(
                 gamePackageName = gamePackageName,
                 name = customName ?: template.title,
                 description = template.description,
                 isActive = false
-            ).toEntity()
+            ).toEntity(),
+            nodes = template.nodes.map { it.toEntity(profileIdOverride = 0L) }
         )
-        dao.insertNodes(template.nodes.map { it.toEntity(profileId) })
-        return profileId
     }
 
     suspend fun createBlankProfile(gamePackageName: String, name: String): Long {
@@ -135,9 +128,10 @@ class KeyForgeRepository(
 
     suspend fun importProfileJson(json: String, targetPackageName: String?): Result<Long> {
         return ProfileSerializer.importFromJson(json, targetPackageName).mapCatching { parsed ->
-            val profileId = dao.insertProfile(parsed.toEntity().copy(id = 0L, isActive = false))
-            dao.insertNodes(parsed.nodes.map { it.toEntity(profileId) })
-            profileId
+            dao.insertProfileWithNodes(
+                profile = parsed.toEntity().copy(id = 0L, isActive = false),
+                nodes = parsed.nodes.map { it.toEntity(profileIdOverride = 0L) }
+            )
         }
     }
 

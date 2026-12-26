@@ -10,4 +10,6 @@
     <string name="cd_game_icon">Game icon</string>
     <string name="cd_hero_banner">KeyForge keyboard and mouse controller</string>
     <string name="cd_arena_preview">Arena overlay preview backdrop</string>
+    <string name="missing_mousegrab_title">Native mouse grab (libmousegrab.so) missing</string>
+    <string name="missing_mousegrab_desc">This APK was built without Android NDK. Mouse events are only observed, so OS cursor/click conflicts will still occur until built with the NDK.</string>
 </resources>

@@ -34,6 +34,7 @@ import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.SportsEsports
 import androidx.compose.material.icons.rounded.StopCircle
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -53,10 +54,12 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.R
 import com.example.data.model.GameEntry
 import com.example.data.model.SystemStatusSnapshot
 import com.example.ui.components.AppIconImage
@@ -64,6 +67,7 @@ import com.example.ui.components.CyberOutlinedActionChip
 import com.example.ui.components.CyberPrimaryButton
 import com.example.ui.components.EngineStatusPill
 import com.example.ui.components.LiveDotIndicator
+import com.example.ui.theme.KfAmberWarning
 import com.example.ui.theme.KfConfigBlue
 import com.example.ui.theme.KfCyanAccent
 import com.example.ui.theme.KfEmeraldConnected
@@ -207,7 +211,47 @@ fun GamesHomeScreen(
                 }
             }
 
-            Spacer(modifier = Modifier.height(14.dp))
+            Spacer(modifier = Modifier.height(10.dp))
+
+            AnimatedVisibility(visible = !systemStatus.mouseGrabBinaryPresent) {
+                Surface(
+                    color = KfAmberWarning.copy(alpha = 0.14f),
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, KfAmberWarning.copy(alpha = 0.7f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 10.dp)
+                        .testTag("missing_mousegrab_warning")
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.WarningAmber,
+                            contentDescription = null,
+                            tint = KfAmberWarning,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = stringResource(R.string.missing_mousegrab_title),
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = KfAmberWarning
+                            )
+                            Text(
+                                text = stringResource(R.string.missing_mousegrab_desc),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = KfTextPrimary
+                            )
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(4.dp))
 
             if (games.isEmpty()) {
                 // Clean inviting empty state

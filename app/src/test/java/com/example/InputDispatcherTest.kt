@@ -294,4 +294,80 @@ class InputDispatcherTest {
         assertFalse(dispatcher.pointerDown("extra_down", PointerScope.GAME_ACTION, 500f, 500f))
         assertEquals(downsBeforePause, sink.commands.count { it.startsWith("D ") })
     }
+
+    @Test
+    fun rapidConsecutiveDispatchTapEmitsDownUpDownUp() = runTest {
+        val testDispatcher = StandardTestDispatcher(testScheduler)
+        val sink = FakeTouchSink()
+        val context: Context = ApplicationProvider.getApplicationContext()
+        val dispatcher = InputDispatcher(
+            privilegeManager = PrivilegeManager(context),
+            customSink = sink,
+            scope = TestScope(testDispatcher)
+        )
+        assertTrue(dispatcher.startServer())
+
+        // First tap starts hold (D)
+        assertTrue(dispatcher.dispatchTap("fire_btn", 1900, 720, holdMs = 30L))
+        // Second tap arrives 10ms later while first tap is still held -> must emit U then D
+        testDispatcher.scheduler.advanceTimeBy(10)
+        testDispatcher.scheduler.runCurrent()
+        assertTrue(dispatcher.dispatchTap("fire_btn", 1900, 720, holdMs = 30L))
+
+        // At t=35ms (past first tap's 30ms deadline, before second tap's 40ms deadline),
+        // the second tap must STILL be held down and not lifted early by the cancelled first job.
+        testDispatcher.scheduler.advanceTimeBy(25)
+        testDispatcher.scheduler.runCurrent()
+        assertEquals(1, dispatcher.activeSlotCount())
+        assertEquals(listOf("D", "U", "D"), sink.commands.map { it.substringBefore(" ") })
+
+        // At t=40ms+, the second tap completes cleanly with U
+        testDispatcher.scheduler.advanceTimeBy(15)
+        testDispatcher.scheduler.runCurrent()
+        assertEquals(0, dispatcher.activeSlotCount())
+        assertEquals(listOf("D", "U", "D", "U"), sink.commands.map { it.substringBefore(" ") })
+    }
+
+    @Test
+    fun rapidLoopTapRestartDoesNotLiftNewLoopEarly() = runTest {
+        val testDispatcher = StandardTestDispatcher(testScheduler)
+        val sink = FakeTouchSink()
+        val context: Context = ApplicationProvider.getApplicationContext()
+        val dispatcher = InputDispatcher(
+            privilegeManager = PrivilegeManager(context),
+            customSink = sink,
+            scope = TestScope(testDispatcher)
+        )
+        assertTrue(dispatcher.startServer())
+
+        dispatcher.startLoopTap(
+            ownerKey = "loop_btn",
+            xPx = 1800,
+            yPx = 700,
+            intervalMs = 80,
+            tapDurationMs = 30,
+            maxDurationMs = 0
+        )
+        testDispatcher.scheduler.advanceTimeBy(10)
+        testDispatcher.scheduler.runCurrent()
+
+        // Restart loop tap mid-hold -> cleanly lifts old hold, starts new hold without old finally canceling it
+        dispatcher.startLoopTap(
+            ownerKey = "loop_btn",
+            xPx = 1800,
+            yPx = 700,
+            intervalMs = 80,
+            tapDurationMs = 30,
+            maxDurationMs = 0
+        )
+        testDispatcher.scheduler.runCurrent()
+        assertEquals(1, dispatcher.activeSlotCount())
+        assertEquals(listOf("D", "U", "D"), sink.commands.map { it.substringBefore(" ") })
+
+        dispatcher.stopLoopTap("loop_btn")
+        testDispatcher.scheduler.advanceTimeBy(100)
+        testDispatcher.scheduler.runCurrent()
+        assertEquals(0, dispatcher.activeSlotCount())
+        assertEquals(listOf("D", "U", "D", "U"), sink.commands.map { it.substringBefore(" ") })
+    }
 }

@@ -159,6 +159,7 @@ class PrivilegeManager(private val context: Context) {
             connectedKeyboardName = keyboardName,
             connectedMouseName = mouseName,
             activeEngine = activeEngine,
+            mouseGrabBinaryPresent = isMouseGrabBinaryPresent(),
             lastCheckMessage = summary
         ).also { _status.value = it }
     }
@@ -186,6 +187,7 @@ class PrivilegeManager(private val context: Context) {
             shizukuPermissionGranted = shizukuPerm,
             overlayPermissionGranted = Settings.canDrawOverlays(context),
             activeEngine = activeEngine,
+            mouseGrabBinaryPresent = isMouseGrabBinaryPresent(),
             lastCheckMessage = message
         )
     }
@@ -272,6 +274,12 @@ class PrivilegeManager(private val context: Context) {
      */
     fun probeEvdevDevices(): String? {
         return readPrivilegedCommandOutput("getevent -p", timeoutMs = 2000L)
+    }
+
+    fun isMouseGrabBinaryPresent(): Boolean {
+        val nativeDir = context.applicationInfo?.nativeLibraryDir ?: return false
+        val binFile = File(nativeDir, "libmousegrab.so")
+        return binFile.exists() && binFile.canExecute()
     }
 
     /**

@@ -1,6 +1,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/input.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
@@ -40,6 +41,8 @@ static const char *ev_key_name(unsigned short code) {
         case BTN_MIDDLE: return "BTN_MIDDLE";
         case BTN_SIDE: return "BTN_SIDE";
         case BTN_EXTRA: return "BTN_EXTRA";
+        case BTN_FORWARD: return "BTN_FORWARD";
+        case BTN_BACK: return "BTN_BACK";
         /* Punctuation */
         case KEY_MINUS: return "KEY_MINUS";
         case KEY_EQUAL: return "KEY_EQUAL";
@@ -181,8 +184,47 @@ int main(int argc, char **argv) {
     printf("GRABBED:%s\n", path);
     fflush(stdout);
 
+    struct pollfd pfds[2];
+    pfds[0].fd = fd;
+    pfds[0].events = POLLIN;
+    pfds[1].fd = STDIN_FILENO;
+    pfds[1].events = POLLIN;
+
     struct input_event events[32];
     while (g_running) {
+        pfds[0].revents = 0;
+        pfds[1].revents = 0;
+        int pr = poll(pfds, 2, -1);
+        if (pr < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            printf("open: poll failed: %s\n", strerror(errno));
+            fflush(stdout);
+            break;
+        }
+
+        if (pfds[1].revents & (POLLHUP | POLLERR | POLLNVAL)) {
+            break;
+        }
+        if (pfds[1].revents & POLLIN) {
+            char drain[64];
+            ssize_t sn = read(STDIN_FILENO, drain, sizeof(drain));
+            if (sn == 0) {
+                break;
+            }
+            if (sn < 0 && errno != EINTR) {
+                break;
+            }
+        }
+
+        if (pfds[0].revents & (POLLHUP | POLLERR | POLLNVAL)) {
+            break;
+        }
+        if (!(pfds[0].revents & POLLIN)) {
+            continue;
+        }
+
         ssize_t n = read(fd, events, sizeof(events));
         if (n < 0) {
             if (errno == EINTR) {

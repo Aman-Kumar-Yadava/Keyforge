@@ -195,6 +195,8 @@ class KeymapOverlayService : Service() {
     private var currentMouseMode: MouseControlMode = MouseControlMode.CURSOR_VISIBLE
     private var isEditMode: Boolean = false
     private var isTargetAppVisible: Boolean = false
+    private var evdevCaptureEnabled: Boolean = true
+    private var lastRestart: Long = 0L
     private var launchGraceUntilMs: Long = 0L
     private var foregroundWatcherJob: Job? = null
     private var cursorPrefsJob: Job? = null
@@ -300,7 +302,12 @@ class KeymapOverlayService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
+        if (intent == null) {
+            startForegroundNotification()
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        when (intent.action) {
             ACTION_STOP -> {
                 stopSelf()
                 return START_NOT_STICKY
@@ -311,34 +318,34 @@ class KeymapOverlayService : Service() {
                 } else if (isTargetAppVisible) {
                     enterEditMode()
                 }
-                return START_STICKY
+                return START_NOT_STICKY
             }
             ACTION_TOGGLE_MOUSE_MODE -> {
                 if (isTargetAppVisible && isDeviceInteractiveAndUnlocked()) {
                     app.container.inputBridge.toggleMouseMode()
                 }
-                return START_STICKY
+                return START_NOT_STICKY
             }
         }
 
-        if (!Settings.canDrawOverlays(this)) {
+        currentProfileId = intent.getLongExtra(EXTRA_PROFILE_ID, 0L)
+        currentGameName = intent.getStringExtra(EXTRA_GAME_NAME).orEmpty().ifBlank { currentGameName }
+        currentGamePkg = intent.getStringExtra(EXTRA_GAME_PKG).orEmpty()
+        startForegroundNotification()
+
+        if (!Settings.canDrawOverlays(this) || currentGamePkg.isBlank()) {
             stopSelf()
             return START_NOT_STICKY
         }
-
-        currentProfileId = intent?.getLongExtra(EXTRA_PROFILE_ID, 0L) ?: currentProfileId
-        currentGameName = intent?.getStringExtra(EXTRA_GAME_NAME) ?: currentGameName
-        currentGamePkg = intent?.getStringExtra(EXTRA_GAME_PKG) ?: currentGamePkg
         launchGraceUntilMs = System.currentTimeMillis() + 3500L
         consecutiveNullFgChecks = 0
         isTargetAppVisible = isDeviceInteractiveAndUnlocked()
 
-        startForegroundNotification()
         _isRunning.value = true
         _activeGameName.value = currentGameName
 
         loadProfileAndStartBridge()
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     private fun buildNotification(statusText: String): Notification {
@@ -468,7 +475,8 @@ class KeymapOverlayService : Service() {
             val safeVisible = isTargetAppVisible && isDeviceInteractiveAndUnlocked()
             isTargetAppVisible = safeVisible
             app.container.inputBridge.setGameInForeground(safeVisible)
-            if (prefs.enableEvdevCapture) {
+            evdevCaptureEnabled = prefs.enableEvdevCapture
+            if (evdevCaptureEnabled) {
                 app.container.inputBridge.startCapture()
             }
 
@@ -538,7 +546,7 @@ class KeymapOverlayService : Service() {
                 }
 
                 if (currentGamePkg.isBlank()) {
-                    delay(350L)
+                    delay(1000L)
                     continue
                 }
 
@@ -567,7 +575,26 @@ class KeymapOverlayService : Service() {
                         setOverlaysVisibleForTargetGame(false, statusReason = "Paused • game not detected")
                     }
                 }
-                delay(350L)
+
+                val now = System.currentTimeMillis()
+                val needsCaptureRestart = !app.container.inputDispatcher.isServerReady ||
+                    !app.container.inputBridge.isCaptureActive
+                if (isTargetAppVisible &&
+                    evdevCaptureEnabled &&
+                    needsCaptureRestart &&
+                    now - lastRestart > 5000L
+                ) {
+                    lastRestart = now
+                    app.container.inputBridge.startCapture()
+                } else if (isTargetAppVisible &&
+                    app.container.inputBridge.isMouseGrabLost &&
+                    now - lastRestart > 5000L
+                ) {
+                    lastRestart = now
+                    app.container.inputBridge.updateMouseGrab(true)
+                }
+
+                delay(1000L)
             }
         }
     }

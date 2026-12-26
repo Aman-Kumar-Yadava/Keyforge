@@ -166,4 +166,24 @@ class KeyboardStateManagerTest {
         assertTrue(manager.clearLatch("node_crouch"))
         assertFalse(manager.isLatched("node_crouch"))
     }
+
+    @Test
+    fun evdevBackAndForwardMapToMouseSideButtons() {
+        assertEquals(
+            com.example.engine.KeyLabelMapper.CODE_MOUSE_SIDE_1,
+            com.example.engine.EvdevKeyMap.keyCodeFromEvdevName("BTN_SIDE")
+        )
+        assertEquals(
+            com.example.engine.KeyLabelMapper.CODE_MOUSE_SIDE_1,
+            com.example.engine.EvdevKeyMap.keyCodeFromEvdevName("BTN_BACK")
+        )
+        assertEquals(
+            com.example.engine.KeyLabelMapper.CODE_MOUSE_SIDE_2,
+            com.example.engine.EvdevKeyMap.keyCodeFromEvdevName("BTN_EXTRA")
+        )
+        assertEquals(
+            com.example.engine.KeyLabelMapper.CODE_MOUSE_SIDE_2,
+            com.example.engine.EvdevKeyMap.keyCodeFromEvdevName("BTN_FORWARD")
+        )
+    }
 }

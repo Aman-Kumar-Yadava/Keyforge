@@ -11,6 +11,8 @@ object EvdevKeyMap {
         "BTN_MIDDLE" to KeyLabelMapper.CODE_MOUSE_MIDDLE,
         "BTN_SIDE" to KeyLabelMapper.CODE_MOUSE_SIDE_1,
         "BTN_EXTRA" to KeyLabelMapper.CODE_MOUSE_SIDE_2,
+        "BTN_BACK" to KeyLabelMapper.CODE_MOUSE_SIDE_1,
+        "BTN_FORWARD" to KeyLabelMapper.CODE_MOUSE_SIDE_2,
         "KEY_MINUS" to KeyEvent.KEYCODE_MINUS,
         "KEY_EQUAL" to KeyEvent.KEYCODE_EQUALS,
         "KEY_LEFTBRACE" to KeyEvent.KEYCODE_LEFT_BRACKET,

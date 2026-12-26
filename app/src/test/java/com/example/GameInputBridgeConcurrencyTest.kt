@@ -1235,5 +1235,38 @@ class GameInputBridgeConcurrencyTest {
         testDispatcher.scheduler.runCurrent()
         assertNotNull("Retriggered macro pointer must stay active and not be killed by first run's cancellation", dispatcher.slotAllocator.get("${InputDispatcher.OWNER_MACRO_PREFIX}node_91"))
     }
+
+    @Test
+    fun mouseGrabRetryCapStopsAfterThreeFailuresAndResetsOnDeviceConnect() = runTest {
+        val testDispatcher = StandardTestDispatcher(testScheduler)
+        val testScope = TestScope(testDispatcher)
+        val sink = BridgeFakeSink()
+        val (bridge, _) = createBridge(sink, testScope) { 100L }
+
+        assertEquals(3, bridge.remainingMouseGrabRetries())
+        repeat(3) {
+            bridge.updateMouseGrab(true)
+        }
+        assertEquals(0, bridge.remainingMouseGrabRetries())
+        assertFalse(bridge.isMouseGrabLost)
+
+        // Plugging in a mouse resets the retry counter.
+        bridge.onDeviceConnected(
+            com.example.data.model.InputDeviceInfo(
+                id = 9,
+                descriptor = "usb-mouse-1",
+                name = "Gaming Mouse",
+                vendorId = 1,
+                productId = 2,
+                isExternal = true,
+                isKeyboard = false,
+                isMouse = true,
+                hasRelativeMotion = true,
+                isVirtual = false,
+                evdevPath = "/dev/input/event4"
+            )
+        )
+        assertEquals(3, bridge.remainingMouseGrabRetries())
+    }
 }
 

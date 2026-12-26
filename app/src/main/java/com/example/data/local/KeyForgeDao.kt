@@ -79,4 +79,56 @@ interface KeyForgeDao {
         clearNodesForProfile(profileId)
         insertNodes(nodes.map { it.copy(id = 0L, profileId = profileId) })
     }
+
+    @Transaction
+    suspend fun insertProfileWithNodes(
+        profile: KeymapProfileEntity,
+        nodes: List<KeyNodeEntity>
+    ): Long {
+        val profileId = insertProfile(profile.copy(id = 0L))
+        if (nodes.isNotEmpty()) {
+            insertNodes(nodes.map { it.copy(id = 0L, profileId = profileId) })
+        }
+        return profileId
+    }
+
+    @Transaction
+    suspend fun insertGameWithProfileAndNodes(
+        game: GameEntryEntity,
+        profile: KeymapProfileEntity,
+        nodes: List<KeyNodeEntity>
+    ): Long {
+        val existing = getGameByPackage(game.packageName)
+        if (existing != null && existing.activeProfileId > 0L) {
+            return existing.activeProfileId
+        }
+        val profileId = insertProfileWithNodes(profile, nodes)
+        upsertGame(game.copy(activeProfileId = profileId))
+        return profileId
+    }
+
+    @Transaction
+    suspend fun setActiveProfileTransaction(pkg: String, profileId: Long) {
+        setActiveProfileFlag(pkg, profileId)
+        updateActiveProfile(pkg, profileId)
+    }
+
+    @Transaction
+    suspend fun saveProfileAndNodesTransaction(
+        profileId: Long,
+        nodes: List<KeyNodeEntity>,
+        updatedAt: Long,
+        overlayOpacity: Float?,
+        showKeyLabels: Boolean?
+    ) {
+        replaceNodesForProfile(profileId, nodes)
+        val current = getProfileById(profileId) ?: return
+        updateProfile(
+            current.copy(
+                updatedAt = updatedAt,
+                overlayOpacity = overlayOpacity ?: current.overlayOpacity,
+                showKeyLabels = showKeyLabels ?: current.showKeyLabels
+            )
+        )
+    }
 }

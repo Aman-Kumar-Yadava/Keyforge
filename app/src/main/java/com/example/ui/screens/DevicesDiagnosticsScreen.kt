@@ -40,8 +40,10 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.example.R
 import com.example.data.model.AppPreferences
 import com.example.data.model.InputBridgeDiagnostics
 import com.example.data.model.InputDeviceInfo
@@ -147,10 +149,48 @@ fun DevicesDiagnosticsScreen(
                     DiagRow("Touch Backend", diagnostics.backendName, diagnostics.isMultiTouchReady)
                     DiagRow("Mouse Mode", diagnostics.mouseMode.label, true)
                     DiagRow("Cursor Grab", diagnostics.grabStatus.label, !diagnostics.grabStatus.isWarning)
+                    val grabBinaryPresent = status.mouseGrabBinaryPresent && !diagnostics.isMouseGrabBinaryMissing
+                    DiagRow(
+                        "Native Grab Binary",
+                        if (grabBinaryPresent) "Bundled (libmousegrab.so)" else "Missing (No NDK build)",
+                        grabBinaryPresent
+                    )
                     DiagRow("Events In / Out", "${diagnostics.eventsCaptured} / ${diagnostics.injectionsSent}", true)
                     DiagRow("Failed Injections", "${diagnostics.failedInjections}", diagnostics.failedInjections == 0)
                     DiagRow("Active Slots / Held Keys", "${diagnostics.activeSlots} / ${diagnostics.heldKeyCount}", true)
                     DiagRow("SYN_DROPPED Recoveries", "${diagnostics.synDroppedCount}", diagnostics.synDroppedCount == 0)
+
+                    if (!grabBinaryPresent) {
+                        Surface(
+                            color = KfAmberWarning.copy(alpha = 0.16f),
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, KfAmberWarning.copy(alpha = 0.75f)),
+                            modifier = Modifier.testTag("devices_missing_mousegrab_warning")
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(10.dp)
+                            ) {
+                                Icon(Icons.Rounded.WarningAmber, contentDescription = null, tint = KfAmberWarning, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = stringResource(R.string.missing_mousegrab_title),
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = KfAmberWarning
+                                    )
+                                    Text(
+                                        text = stringResource(R.string.missing_mousegrab_desc),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = KfTextPrimary
+                                    )
+                                }
+                            }
+                        }
+                    }
 
                     diagnostics.grabWarning?.let { warn ->
                         Surface(

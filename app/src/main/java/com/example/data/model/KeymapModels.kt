@@ -250,6 +250,7 @@ data class SystemStatusSnapshot(
     val connectedKeyboardName: String? = null,
     val connectedMouseName: String? = null,
     val activeEngine: ActiveEngineState = ActiveEngineState.UNAVAILABLE,
+    val mouseGrabBinaryPresent: Boolean = true,
     val lastCheckMessage: String = "Tap Recheck to probe Root and Shizuku."
 )
 
@@ -260,6 +261,7 @@ data class InputBridgeDiagnostics(
     val mouseMode: MouseControlMode = MouseControlMode.CURSOR_VISIBLE,
     val grabStatus: PointerGrabStatus = PointerGrabStatus.IDLE,
     val grabWarning: String? = null,
+    val isMouseGrabBinaryMissing: Boolean = false,
     val eventsCaptured: Int = 0,
     val injectionsSent: Int = 0,
     val failedInjections: Int = 0,
